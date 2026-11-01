@@ -384,7 +384,7 @@ async def warm():
 
     async def ping(p: Provider) -> dict:
         try:
-            r = await upstream.send(p.endpoint, headers={"Accept": "application/json"})
+            r = await upstream.send(p.endpoint, headers={"Accept": "application/json"}, retry=True)
         except UpstreamError as exc:
             return {"id": p.id, "ok": False, "error": str(exc)}
         t = r.timing

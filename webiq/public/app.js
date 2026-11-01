@@ -70,7 +70,7 @@ async function init() {
   if (cfg.hubUrl) $('home').href = cfg.hubUrl;
   for (const m of cfg.markets) els.market.append(new Option(t(`market.${m}`, null, m), m));
   lanes = cfg.providers;
-  renderJudges();
+  renderJudges(true);
 
   const draft = loadDraft();
   if (draft) {
@@ -128,9 +128,9 @@ function switchLang(next) {
   for (const g of els.preset.querySelectorAll('optgroup')) g.label = t(`group.${g.dataset.group}`, null, g.dataset.group);
   for (const o of els.market.options) o.textContent = t(`market.${o.value}`, null, o.value);
   if (!running) els.runBtn.textContent = t('btn.run');
+  renderJudges();
   renderHeader();
   renderPicks();
-  renderJudges();
   render();
 }
 
@@ -165,7 +165,7 @@ function readSpec() {
 }
 
 // Off, the LLM judge, and the decision models; unconfigured ones are listed but disabled.
-function renderJudges() {
+function renderJudges(initial = false) {
   const keep = els.judge.value;
   els.judge.replaceChildren(new Option(t('judge.off'), ''), ...cfg.judges.map((j) => {
     const o = new Option(`${t(j.kind === 'llm' ? 'judge.llm' : 'judge.decision', { label: j.label, model: j.model ?? '' })}${j.ready ? '' : ` (${t('pick.notConfigured')})`}`, j.id);
@@ -173,7 +173,8 @@ function renderJudges() {
     return o;
   }));
   const fallback = cfg.judges.find((j) => j.id === cfg.defaultJudge && j.ready) ?? cfg.judges.find((j) => j.ready);
-  els.judge.value = keep && cfg.judges.some((j) => j.id === keep && j.ready) ? keep : fallback?.id ?? '';
+  const valid = keep === '' || cfg.judges.some((j) => j.id === keep && j.ready);
+  els.judge.value = !initial && valid ? keep : fallback?.id ?? '';
 }
 
 function judgeById(id) {
@@ -233,7 +234,7 @@ async function runLane(l) {
   step(r, 'searching');
   const data = await post('/api/search', { provider: l.id, ...ran });
   r.search = data;
-  if (!data.ok) return fail(r, data.error);
+  if (!data.ok) return fail(r, errorText(data));
   r.status = 'done';
   r.since = null;
   render();
@@ -261,7 +262,7 @@ async function gradeRelevance(chosen) {
     question: ran.query,
     lanes: graded.map((l) => ({ id: l.id, sources: runs[l.id].search.results.map((s) => ({ title: s.title, url: s.url, date: s.date, dateKind: s.dateKind, dateMonth: s.dateMonth, content: s.content })) })),
   });
-  for (const l of graded) runs[l.id].rel = data.ok ? { ok: true, items: data.lanes[l.id] ?? [] } : { ok: false, error: data.error };
+  for (const l of graded) runs[l.id].rel = data.ok ? { ok: true, items: data.lanes[l.id] ?? [] } : { ok: false, error: errorText(data) };
   if (data.ok) ran.relInfo = { judge: judgeById(data.judge), latencyMs: data.latencyMs, documents: data.documents };
   render();
 }
@@ -277,6 +278,12 @@ async function post(url, body) {
   } catch (err) {
     return { ok: false, error: t('notice.serverError', { msg: err.message }) };
   }
+}
+
+function errorText(data) {
+  const wait = Number.isFinite(data.retryAfterSeconds) && data.retryAfterSeconds > 0
+    ? ` ${t('notice.retryAfter', { n: Math.ceil(data.retryAfterSeconds) })}` : '';
+  return `${data.error ?? t('status.failed')}${wait}`;
 }
 
 // Live seconds counter on every lane still working.
@@ -308,9 +315,11 @@ async function speedTest() {
 
   await Promise.all(chosen.map(async (l) => {
     const data = await post('/api/speedtest', { provider: l.id, ...spec, runs: SPEED_RUNS });
-    speed.byLane[l.id] = data.ok
-      ? { status: 'done', latencies: data.latencies, roundTripMs: data.roundTripMs, cost: data.cost }
-      : { status: 'error', latencies: data.latencies ?? [], error: data.error };
+    speed.byLane[l.id] = {
+      status: data.ok ? 'done' : 'error', latencies: data.latencies ?? [],
+      requestedRuns: data.requestedRuns ?? SPEED_RUNS, roundTripMs: data.roundTripMs, cost: data.cost,
+      error: data.ok ? null : errorText(data),
+    };
     render();
   }));
 
@@ -560,15 +569,19 @@ function laneCard(l) {
 // ── speed chart: one row per service, sorted fastest first ──
 
 function renderSpeed() {
-  const rows = Object.entries(speed.byLane).map(([id, s]) => ({ l: lanes.find((x) => x.id === id), s, st: s.latencies.length ? pstats(s.latencies) : null }));
-  rows.sort((a, b) => (a.st?.p50 ?? Infinity) - (b.st?.p50 ?? Infinity));
+  const rows = Object.entries(speed.byLane).map(([id, s]) => ({
+    l: lanes.find((x) => x.id === id), s, st: s.latencies.length ? pstats(s.latencies) : null,
+    complete: s.status === 'done' && s.latencies.length === (s.requestedRuns ?? SPEED_RUNS),
+  }));
+  rows.sort((a, b) => Number(b.complete) - Number(a.complete) || (a.st?.p50 ?? Infinity) - (b.st?.p50 ?? Infinity));
   const scale = Math.max(1, ...rows.map((x) => x.st?.max ?? 0));
-  const fastest = rows.find((x) => x.st)?.st.p50;
+  const fastest = rows.find((x) => x.complete && x.st)?.st.p50;
   const pos = (v) => `${((v / scale) * 100).toFixed(1)}%`;
 
   els.speedLegend.innerHTML = t('speed.legend', { n: SPEED_RUNS, query: esc(speed.spec.query.slice(0, 60)) });
-  setHtml(els.speed, rows.map(({ l, s, st }) => {
+  setHtml(els.speed, rows.map(({ l, s, st, complete }) => {
     let body;
+    const count = t('speed.samples', { n: s.latencies.length, k: s.requestedRuns ?? SPEED_RUNS });
     if (st) {
       body = `
         <span class="sp-track" role="img" aria-label="${esc(t('speed.aria', { p50: st.p50, p95: st.p95 }))}">
@@ -576,13 +589,14 @@ function renderSpeed() {
           <span class="sp-p50" style="width:${pos(st.p50)}"></span>
           <span class="sp-p95" style="left:${pos(st.p95)}"></span>
         </span>
-        <span class="sp-nums"><b>${st.p50} ms</b> p50 · ${st.p95} ms p95${s.roundTripMs != null ? ` · <span class="muted">${t('speed.rtt', { ms: s.roundTripMs })}</span>` : ''}${fastest && st.p50 !== fastest ? ` · <span class="muted">${t('speed.slower', { x: (st.p50 / fastest).toFixed(1) })}</span>` : ''}</span>`;
+        <span class="sp-nums"><b>${st.p50} ms</b> p50 · ${st.p95} ms p95${s.roundTripMs != null ? ` · <span class="muted">${t('speed.rtt', { ms: s.roundTripMs })}</span>` : ''}${complete && fastest > 0 && st.p50 !== fastest ? ` · <span class="muted">${t('speed.slower', { x: (st.p50 / fastest).toFixed(1) })}</span>` : ''}<small>${count}${complete ? '' : ` · ${t('speed.partial')}`}</small></span>`;
     } else if (s.status === 'running') {
       body = '<span class="sp-track"><span class="skeleton small"></span></span><span class="sp-nums muted">…</span>';
     } else {
-      body = `<span class="sp-nums err">${esc(s.error ?? t('status.failed'))}</span>`;
+      body = `<span class="sp-nums"><small>${count}</small></span>`;
     }
-    return `<div class="sp-row lane-${l.id}"><span class="sp-name"><span class="swatch" aria-hidden="true"></span>${esc(l.label)}</span>${body}</div>`;
+    const error = s.status === 'error' ? `<span class="sp-error err">${esc(s.error ?? t('status.failed'))}</span>` : '';
+    return `<div class="sp-row lane-${l.id}${complete ? '' : ' incomplete'}"><span class="sp-name"><span class="swatch" aria-hidden="true"></span>${esc(l.label)}</span>${body}${error}</div>`;
   }).join('') + `<p class="sp-key muted">${t('speed.key')}</p>`);
 }
 

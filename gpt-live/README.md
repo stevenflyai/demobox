@@ -67,7 +67,7 @@ With the WebSocket relay, use headphones so GPT-Live doesn't hear itself.
 - **404**: `BASE_URL` is wrong, or `gpt-live-1` isn't deployed in that resource or region.
 - **Error mentioning a model or deployment at start**: `DELEGATION_MODEL` must match a deployment in the same resource.
 - **Voice rejected**: pick `marin`. The other names in the list are the launch voices and may not all be enabled on your resource yet.
-- **Mic blocked**: browsers only allow the microphone on `localhost` or `https`. To demo from another machine, put the server behind HTTPS.
+- **Mic blocked**: open the page on `localhost` and allow microphone access. The demo accepts local connections only; direct LAN access is not supported.
 - **WebRTC fails on corporate Wi-Fi**: switch *Connection* to *WebSocket relay*.
 
 ## Files

@@ -20,7 +20,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
-from fastapi import Request
 
 from demokit import create_app, reply, serve
 
@@ -204,23 +203,15 @@ async def list_demos():
 
 
 @app.post("/api/demos/{demo_id}/{action}")
-async def control(demo_id: str, action: str, request: Request):
+async def control(demo_id: str, action: str):
     if action not in ("start", "stop"):
         return reply({"error": "Not Found"}, 404)
-    if not same_origin(request):
-        return reply({"error": "Cross-origin request refused"}, 403)
     d = next((x for x in load_demos() if x["id"] == demo_id), None)
     if not d:
         return reply({"error": "Unknown demo"}, 404)
     if action == "start":
         return reply(await start_demo(d))
     return reply({"ok": stop_demo(d["id"])})
-
-
-def same_origin(request: Request) -> bool:
-    """Only the hub page itself may start or stop processes."""
-    origin = request.headers.get("origin")
-    return not origin or origin in (f"http://localhost:{PORT}", f"http://{HOST}:{PORT}")
 
 
 # ───────────────────────── start ─────────────────────────

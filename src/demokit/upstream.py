@@ -117,8 +117,8 @@ class Upstream:
         self.client = httpx.AsyncClient(timeout=timeout, limits=httpx.Limits(keepalive_expiry=60))
         self.round_trips: dict[str, int] = {}
 
-    async def send(self, url: str, method: str = "GET", headers: dict | None = None, body=None, retry: bool = True) -> Reply:
-        """Sends body as compact JSON (when given) and reads the whole response."""
+    async def send(self, url: str, method: str = "GET", headers: dict | None = None, body=None, retry: bool = False) -> Reply:
+        """Send once; only unbilled GET/HEAD callers may opt into a stale-connection retry."""
         content = None if body is None else json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
         marks: dict[str, float] = {}
 
@@ -131,9 +131,13 @@ class Upstream:
         except httpx.TimeoutException as exc:
             raise UpstreamError(f"timed out after {self.timeout:g}s") from exc
         except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError) as exc:
-            # The service closed a pooled connection while it sat idle: retry once on a fresh one.
-            if retry and "connection.connect_tcp.started" not in marks:
-                return await self.send(url, method, headers, body, retry=False)
+            # A lost reply does not prove the service failed to process (and bill) the request.
+            if retry and method.upper() in ("GET", "HEAD") and "connection.connect_tcp.started" not in marks:
+                retry_started = time.perf_counter()
+                result = await self.send(url, method, headers, body, retry=False)
+                result.timing["retryMs"] = _ms(retry_started - t0)
+                result.timing["totalMs"] = _ms(time.perf_counter() - t0)
+                return result
             raise UpstreamError(str(exc) or type(exc).__name__) from exc
         except httpx.HTTPError as exc:
             raise UpstreamError(str(exc) or type(exc).__name__) from exc

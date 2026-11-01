@@ -108,7 +108,10 @@ const STRINGS = {
     'card.relevanceFailed': 'Relevance grading failed',
 
     'speed.title': 'Speed test',
-    'speed.legend': '{n} sequential searches per service after one warm-up call, all on open connections, for "{query}". Services run in parallel.',
+    'speed.legend': 'Up to {n} measured searches per service after one warm-up call, for "{query}". Connections are reused when available; calls sharing an account run sequentially.',
+    'speed.samples': '{n}/{k} samples',
+    'speed.partial': 'Incomplete · not ranked',
+    'notice.retryAfter': 'Wait at least {n} seconds before retrying.',
     'speed.aria': 'p50 {p50} ms, p95 {p95} ms',
     'speed.rtt': 'network round trip ~{ms} ms',
     'speed.slower': '{x}× the fastest',
@@ -237,7 +240,10 @@ const STRINGS = {
     'card.relevanceFailed': '相关度评审失败',
 
     'speed.title': '速度测试',
-    'speed.legend': '每个服务先预热一次，再连续检索 {n} 次，均复用已建立的连接；查询为「{query}」。各服务并行测试。',
+    'speed.legend': '每个服务先预热一次，再测量最多 {n} 次检索；查询为「{query}」。尽量复用连接，共用账号的请求依次执行。',
+    'speed.samples': '{n}/{k} 个样本',
+    'speed.partial': '未完成 · 不参与排名',
+    'notice.retryAfter': '请至少等待 {n} 秒后再重试。',
     'speed.aria': 'p50 {p50} ms，p95 {p95} ms',
     'speed.rtt': '网络往返 ~{ms} ms',
     'speed.slower': '是最快的 {x} 倍',

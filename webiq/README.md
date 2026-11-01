@@ -30,8 +30,8 @@ A browser demo that sends **one query to Microsoft Web IQ and the leading web se
 
 ## What to show
 
-- **Speed.** The *Search* column is the search API alone, measured on this server. Press **Speed test** for one warm-up and 10 sequential calls per service on open connections: p50, p95, and the spread, sorted fastest first. The network round trip to each host is shown, so service time can be told apart from distance (Microsoft quotes 164 ms p95 for Web IQ; this measures it from where you are).
-- **Relevance judge.** Pick it under the services: the LLM judge (`JUDGE_MODEL`), a decision model (**Microsoft-Decision-1**, the **GPT Decisions API**, or **Jev**), or *Off*. Every judge gets the same pooled input: the grading rules, the question, and every result from every service, shuffled and without service names. The LLM judge returns all grades as JSON in one call; a decision model answers one 0–3 score question per result (in batches of 20, sent in parallel) and the grade is its most probable level. Decision models take their task from the question and the level descriptions and treat the input as data, so the key rule (judge what a result says, not how old it is) is stated in every question and level too; with it only in the input, they marked older pages down. The line under the table says which judge graded and how long it took; decision models typically grade 30–40 results in 1–4 s, against 6–7 s for the LLM judge, and agree with it closely. Switch judges and run again to show that the ranking holds.
+- **Speed.** The *Search* column is the search API alone, measured on this server. Press **Speed test** for one warm-up and up to 10 measured calls per service: p50, p95, and the spread, sorted fastest first. Connections are reused when available; the service may close them between calls. Every row shows completed/requested samples. Interrupted tests retain their samples and error, but do not compete for fastest or set the relative-speed reference. The network round trip to each host is shown, so service time can be told apart from distance (Microsoft quotes 164 ms p95 for Web IQ; this measures it from where you are).
+- **Relevance judge.** Pick it under the services: the LLM judge (`JUDGE_MODEL`), a decision model (**Microsoft-Decision-1**, the **GPT Decisions API**, or **Jev**), or *Off*. Every judge gets the same pooled input: the grading rules, the question, and every result from every service, shuffled and without service names. The LLM judge returns all grades as JSON in one call; a decision model answers one 0–3 score question per result (in batches of 20, sent sequentially on the shared account) and the grade is its most probable level. Decision models take their task from the question and the level descriptions and treat the input as data, so the key rule (judge what a result says, not how old it is) is stated in every question and level too; with it only in the input, they marked older pages down. The line under the table says which judge graded and how long it took. Switch judges and run again to compare their timings and rankings; results depend on the model and available evidence.
 - **Relevance.** Once every search is back, the judge grades every result from every service, shuffled, without the service names. Each result gets 0–3: **3** gives the answer with specifics, **2** partly answers, **1** on topic but doesn't answer or has been superseded, **0** off topic. Broad questions (*latest developments*) need concrete, checkable specifics for a 3; a list of buzzwords is 2 at most. A question that lists what it wants (*launch date, US price, and chip* for three phones) needs most of that list for a 3; a result with one or two of the facts is 2. For *latest* questions, the judge uses the other services' results and the dates to spot results that have been replaced (a narrow *latest version* question) without marking a page down for its age alone. The judge sees each result's whole text as the service returned it (within the content budget) and the current time, in UTC and New York. A question about *today* or *this week* counts only documents about that period, in the question's own time zone (US markets: New York), and the judge tells the day from what a document reports rather than its date label, which is often stale on live pages. Results share a grade across services only when their normalized URL, full case-sensitive excerpt, title, and date match. Within a service, a repeated URL or identical full excerpt is marked *dup* and scores 0; a shared excerpt prefix is not a duplicate. The score weights grades 3, 2, 1, 0 as 3, 1, 0, 0: a result that states the answer counts fully, a partial answer a third, and an on-topic result that doesn't help answer counts nothing, because it only fills the model's context. A service with ten such results would otherwise outscore one with three answers and seven misses. The weighted sum is averaged over the number of results asked for (missing search results count as 0) and scaled to 0–10; the table also shows how many results state the answer, and *n/k returned* when a service sent fewer results than asked for, so a low score from a short list reads differently from one from poor results. Every document must have exactly one valid grade. Missing, refused, duplicate, unknown, or invalid judgments fail the relevance run instead of becoming numeric scores. Click a result to see the exact text the service returned.
 - **Freshness intent.** Web IQ has no freshness parameter; it decides per query whether to rank fresh documents first and reports it as `querySignals.freshness`. The Web IQ card shows it as *freshness query: yes / no* (web search only), which explains old results for a question that says *latest*.
 - **Freshness.** *Freshest* is the newest date among the results the judge graded useful (2 or 3), so a new page that doesn't help answer doesn't count. The cell shows how many of those useful results carry a date; services date their results differently (Web IQ `lastUpdatedAt`, Brave `page_age`, Exa `publishedDate`, Perplexity `date`, SerpApi Google's display date, Tavily only on news searches, Parallel rarely), so it is ranked only when at least half the useful results are dated. Each value is tagged *ranked* or *not ranked* (greyed, with the reason on hover); only ranked values compete for best. *No dates* means the service sent none, not that its results are old. When a service sends no publish or update date, the date in the URL is used and marked *from URL*: an arXiv ID (`2610.01936` is October 2026, shown as the month and ranked as its 1st) or a date in the path (`/2026/08/08/`). A date the service sends always wins. Crawl dates are shown, marked *crawled*, but not ranked; when a service's newest crawl is newer than its newest publish date (Web IQ sends only a crawl date for some pages), the cell says so. Dates more than a day in the future are bad metadata and are ignored, with a note. With the judge off, all results count.
@@ -54,7 +54,9 @@ A browser demo that sends **one query to Microsoft Web IQ and the leading web se
 - Market maps to each API's own language and country fields.
 - **News** uses each API's news search and limits it to the past week wherever the API has a time window: Tavily `topic=news` + `time_range=week`, Exa `category=news` + `startPublishedDate`, Brave `/news/search` + `freshness=pw`, Perplexity `search_recency_filter=week`, SerpApi `tbm=nws` + `tbs=qdr:w`. Web IQ's `/search/news` and Parallel have no time window, so they can return older pages. Without the window, Tavily's news search returned articles up to a year old.
 - SerpApi caches a query for an hour and serves repeats from cache for free. `SERPAPI_NO_CACHE=true` (the default) makes every call, including the speed test, a live Google search.
-- All services run in parallel from the same server over pooled keep-alive connections.
+- Different upstream accounts run in parallel from the same server over pooled keep-alive connections. Calls to the same origin using the same key run sequentially, including Parallel modes and decision-judge batches. Queue time is outside the measured upstream latency.
+- Search and speed-test responses must contain a valid provider result envelope. HTML, malformed result arrays, and explicit failure states produce errors rather than empty searches or benchmark samples. Documented empty responses are accepted, including SerpApi's successful empty searches with an explanatory `error` string.
+- Dates are normalized in UTC; timestamp precision is preserved and timezone-free timestamps are treated as UTC. Malformed dates are ignored in favor of valid fallback fields or URL dates, and impossible calendar dates do not roll forward into another month. Relative English, Chinese, Japanese, and German date forms are supported.
 - Modes are configurable, so you can match tiers: `TAVILY_SEARCH_DEPTH`, `EXA_SEARCH_TYPE`, `PARALLEL_MODE`, `WEBIQ_CONTENT_FORMAT`. The card header shows the mode in use.
 
 ## Settings (`.env`)
@@ -70,7 +72,7 @@ A browser demo that sends **one query to Microsoft Web IQ and the leading web se
 | `BRAVE_API_KEY` | — | Web or News search with `extra_snippets` |
 | `PERPLEXITY_API_KEY` | — | |
 | `PARALLEL_API_KEY`, `PARALLEL_MODE` | —, `basic,advanced` | `turbo` / `fast` ($1) / `basic` / `advanced` ($5). A comma-separated list gives one lane per mode; the default compares Parallel's $5 tier with Web IQ's $7. |
-| `SERPAPI_API_KEY`, `SERPAPI_NO_CACHE` | —, `true` | Google results via SerpApi. The key travels in the URL; the wire view and logs redact it. |
+| `SERPAPI_API_KEY`, `SERPAPI_NO_CACHE` | —, `true` | Google results via SerpApi. The key travels in the URL; requests, responses, errors, and DEBUG logs redact credentials before shortening text. |
 | `*_BASE_URL` | each vendor's API | Override for a proxy or gateway. |
 | `*_PRICE_PER_1K` | list prices, Oct 2026 | Web IQ 7, Tavily 8 (basic; advanced uses 2 credits), Exa 7, Brave 5, Perplexity 5, Parallel 5 (basic, advanced) or 1 (turbo, fast), SerpApi 15 (Developer plan, $75 for 5,000) |
 | `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_AUTH_HEADER` | —, —, `auto` | Azure OpenAI / Foundry resource for the relevance judge (Responses API). |
@@ -87,24 +89,34 @@ A browser demo that sends **one query to Microsoft Web IQ and the leading web se
 
 - **401 / 403**: the message names the key to check (`WEBIQ_API_KEY`, `MODEL_API_KEY`, …).
 - **402** (Exa) or out-of-credit errors: top up the account.
-- **429**: rate limit; wait a moment, or run the speed test with fewer services ticked.
+- **429**: rate limit or exhausted quota. When the service sends `Retry-After` (seconds or an HTTP date), the UI shows the wait and the server enforces that cooldown for the shared account. Without the header, a one-second local cooldown prevents an immediate burst. Other accounts can continue. Requests are never automatically replayed; retry after the cooldown, or check the account's quota if failures persist. A full eight-lane speed test makes up to 88 calls including warm-ups.
 - **"Relevance grading failed"**: the message names the variable to check (`MODEL_*` / `JUDGE_MODEL` for the LLM judge, `MS_DECISION_*`, `GPT_DECISION_*`, or `JEV_*` for a decision model). The search columns still work; pick another judge or *Off*.
 
 ## Tests
 
-Run the relevance regression tests from the repo root:
+Run the Python regressions from the repo root:
 
 ```bash
 uv run pytest
 ```
 
-The tests use isolated configuration and mocked judge responses without reading `.env` or calling external APIs. They cover full-excerpt deduplication, provider-order independence, metadata differences, all judge adapters, invalid or incomplete grades, and parallel batches.
+The tests use isolated configuration and mocked responses without reading `.env` or calling external APIs. They cover relevance deduplication and grade validation, all search adapters, malformed and empty responses, partial speed tests, UTC dates and invalid metadata, credential redaction, and shared-account cooldowns.
+
+With Node.js installed, run the browser-logic regressions (no packages or build step required):
+
+```bash
+node --test webiq/test_ui.cjs
+```
+
+These execute the actual UI functions with a small mock DOM and HTTP responses, checking judge Off across language changes, incomplete speed rankings, cooldown messages, and scoring rules. A real-browser check remains useful for layout and interactions.
 
 ## Files
 
 ```
 server.py            config, one adapter per search API, POST /api/search, /api/relevance, /api/speedtest
 test_relevance.py    pytest regressions for relevance dedup, judge adapters, and grade validation
+test_search.py       pytest regressions for search, speed tests, dates, rate limits, and redaction
+test_ui.cjs          Node built-in tests for UI state, speed rankings, and scoring
 public/index.html    page
 public/app.js        query editor, parallel runs, leaderboard, speed chart, result cards, wire view
 public/scenarios.js  preset questions (edit or add your own here)

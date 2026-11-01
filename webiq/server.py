@@ -11,21 +11,23 @@ Keys are read from .env and never leave this process.
 
 import asyncio
 import json
+import math
 import os
 import random
 import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode
+from urllib.parse import parse_qsl, quote, quote_plus, urlencode
 from zoneinfo import ZoneInfo
 
 from fastapi import Request
 
 from demokit import (
-    Upstream, UpstreamError, auth_headers, create_app, dig, is_azure_host, key_missing, load_env, num, origin,
-    parse_url, read_json, reply, safe_host, serve, upstream_message, with_hint,
+    Reply, Upstream, UpstreamError, auth_headers, create_app, dig, is_azure_host, key_missing, load_env, num, origin,
+    parse_url, read_json, reply as json_reply, safe_host, serve, upstream_message, with_hint,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -196,7 +198,7 @@ DECISION_JUDGES = [
     decision_judge("jev", "Jev", "systemone", "JEV", "jev-latest", "https://api.typesafe.ai"),
 ]
 DEFAULT_JUDGE = env("RELEVANCE_JUDGE", "llm").lower()  # llm, or a decision judge id; the page can switch per run
-DECISION_BATCH = 20  # score questions per decision request; batches run in parallel
+DECISION_BATCH = 20  # score questions per request; the account gate serializes batches
 
 PORT = int(env.number("PORT", 3003)) or 3003
 TIMEOUT = env.number("REQUEST_TIMEOUT_SECONDS", 90) or 90
@@ -308,7 +310,7 @@ class WebIQ(Service):
         dates = [("datePublished", "published"), ("publishedAt", "published"), ("lastUpdatedAt", "updated"), ("lastUpdated", "updated"), ("crawledAt", "crawled")]
         return [
             {"title": first(r, "title", "name"), "url": r.get("url"), "content": first(r, "content", "snippet", "description"), **pick_date(r, dates)}
-            for r in records(d, "webResults", "newsResults", "results", "value")
+            for r in records(d, "newsResults" if q.news else "webResults", "results", "value")
         ]
 
 
@@ -364,8 +366,12 @@ class Brave(Service):
                     {"X-Subscription-Token": p.api_key, "Accept": "application/json"})
 
     def parse(self, d, q):
-        results = dig(d, "web", "results")
-        rows = [r for r in results if isinstance(r, dict)] if isinstance(results, list) else records(d, "results")
+        if not q.news and "web" in d:
+            rows = records(d["web"], "results")
+        elif "results" not in d and d.get("type") in ("search", "news") and isinstance(d.get("query"), dict):
+            rows = []  # Brave omits optional result sections when a valid search has no matches.
+        else:
+            rows = records(d, "results")
 
         def content(r):
             extra = r.get("extra_snippets") if isinstance(r.get("extra_snippets"), list) else []
@@ -430,10 +436,14 @@ class SerpApi(Service):
         return Call(f"{base}/search.json?{urlencode(params)}", "GET", {})
 
     def parse(self, d, q):
+        field = "news_results" if q.news else "organic_results"
+        # SerpApi omits the result array for legitimate empty searches, including an explanatory error string.
+        if field not in d and dig(d, "search_metadata", "status") == "Success":
+            return []
         return [
             {"title": r.get("title"), "url": r.get("link"), "content": r.get("snippet"),
-             **pick_date({"date": display_date(r.get("date"))}, [("date", "published")])}
-            for r in records(d, "news_results" if q.news else "organic_results")
+             **pick_date(r, [("date", "published")])}
+            for r in records(d, field)
         ]
 
 
@@ -470,11 +480,29 @@ def query_of(body: dict) -> Query:
 async def run_search(p: Provider, q: Query):
     call = SERVICES[p.service].build(p, q)
     if DEBUG:
-        print(f"[{p.id}] → {call.method} {redact_url(call.url)}\n{json.dumps(call.body, ensure_ascii=False) if call.body else ''}")
-    r = await send(call.url, call.method, {"Accept": "application/json", **call.headers}, call.body)
+        print(f"[{p.id}] → {call.method} {redact_url(call.url)}\n{json.dumps(redact(call.body), ensure_ascii=False) if call.body else ''}")
+    r = await send_for_account(call.url, p.api_key, call.method, {"Accept": "application/json", **call.headers}, call.body)
     if DEBUG:
-        print(f"[{p.id}] ← {r.status} {r.timing['totalMs']}ms {r.text[:800]}")
+        print(f"[{p.id}] ← {r.status} {r.timing['totalMs']}ms {response_preview(r)}")
     return call, r
+
+
+class SearchResponseError(ValueError):
+    """An upstream reply cannot be used as a successful search or benchmark sample."""
+
+
+def search_results(p: Provider, q: Query, data) -> list[dict]:
+    if not isinstance(data, dict):
+        raise SearchResponseError("Expected a JSON search response")
+    serp_status = dig(data, "search_metadata", "status") if p.service == "serpapi" else None
+    if (serp_status is not None and serp_status != "Success") or (data.get("error") and serp_status != "Success"):
+        raise SearchResponseError(redact(upstream_message(200, data, "Search did not complete")))
+    parsed = SERVICES[p.service].parse(data, q)
+    for row in parsed:
+        url = parse_url(row.get("url"))
+        if not url or url.scheme not in ("http", "https"):
+            raise SearchResponseError("A search result has no valid HTTP(S) URL")
+    return [result_of(row, q) for row in redact(parsed)[:q.count]]
 
 
 def search_cost(p: Provider, data) -> float:
@@ -633,12 +661,12 @@ async def grade_with_llm(text: str, docs: list[Doc]) -> dict:
     if JUDGE_EFFORT:
         request["reasoning"] = {"effort": JUDGE_EFFORT}
     try:
-        r = await send(MODEL_ENDPOINT, "POST", {**MODEL_AUTH, "Content-Type": "application/json", "Accept": "application/json"}, request)
+        r = await send_for_account(MODEL_ENDPOINT, MODEL_API_KEY, "POST", {**MODEL_AUTH, "Content-Type": "application/json", "Accept": "application/json"}, request)
     except UpstreamError as exc:
         return {"ok": False, "error": f"Could not reach {safe_host(MODEL_ENDPOINT)}: {exc}"}
     data = r.data
     if not r.ok:
-        return {"ok": False, "status": r.status,
+        return {"ok": False, "status": r.status, **rate_limit_info(r),
                 "error": upstream_error("MODEL_API_KEY", "MODEL_BASE_URL", r.status, data, r.text, JUDGE_MODEL, "JUDGE_MODEL")}
     try:
         out = json.loads(output_text(data))
@@ -652,7 +680,7 @@ async def grade_with_llm(text: str, docs: list[Doc]) -> dict:
 
 
 # A decision model gets the same rules and documents as its input, and one score question per document (levels 0-3).
-# The grade is the most probable level. Batches of DECISION_BATCH questions run in parallel.
+# The grade is the most probable level. Each batch uses the shared account gate.
 # Decision models take their task from the question and level text and treat the input as data, so the rules that
 # matter most (judge content, not age) are stated here too; with them only in the input, older pages were marked down.
 DECISION_LEVELS = [
@@ -703,16 +731,16 @@ async def decide(d: DecisionJudge, state: str, batch: list[Doc]) -> dict:
             "questions": {f"doc{doc.n}": {"type": "score", "instructions": decision_instructions(doc.n), "criteria": criteria} for doc in batch},
         }
     if DEBUG:
-        print(f"[relevance:{d.id}] → POST {d.endpoint} ({len(batch)} questions)")
+        print(f"[relevance:{d.id}] → POST {redact_url(d.endpoint)} ({len(batch)} questions)")
     try:
-        r = await send(d.endpoint, "POST", d.headers(), request)
+        r = await send_for_account(d.endpoint, d.api_key, "POST", d.headers(), request)
     except UpstreamError as exc:
         return {"ok": False, "error": f"Could not reach {safe_host(d.endpoint)}: {exc}"}
     data = r.data
     if DEBUG:
-        print(f"[relevance:{d.id}] ← {r.status} {r.timing['totalMs']}ms {r.text[:800]}")
+        print(f"[relevance:{d.id}] ← {r.status} {r.timing['totalMs']}ms {response_preview(r)}")
     if not r.ok:
-        return {"ok": False, "status": r.status, "error": upstream_error(
+        return {"ok": False, "status": r.status, **rate_limit_info(r), "error": upstream_error(
             f"{d.env_prefix}_API_KEY", f"{d.env_prefix}_BASE_URL", r.status, data, r.text, d.model, f"{d.env_prefix}_MODEL")}
 
     answers = dig(data, "answers")
@@ -766,6 +794,24 @@ def decision_grade(protocol: str, answers, name) -> int | None:
 app = create_app()
 upstream = Upstream(timeout=TIMEOUT)
 send = upstream.send  # module-level so the tests can swap in a mock
+account_locks: dict[tuple, asyncio.Lock] = {}
+account_cooldowns: dict[tuple, float] = {}
+
+
+async def send_for_account(url, api_key, method="GET", headers=None, body=None):
+    """Share concurrency and 429 cooldowns across lanes/models using one account; never replay a request."""
+    account = (origin(parse_url(url)), api_key)
+    async with account_locks.setdefault(account, asyncio.Lock()):
+        remaining = account_cooldowns.get(account, 0) - time.monotonic()
+        if remaining > 0:
+            return Reply(429, '{"error":"This upstream account is cooling down after a rate limit"}',
+                         {"totalMs": 0}, {"retry-after": str(math.ceil(remaining))})
+        r = await send(url, method, headers, body)
+        if r.status == 429:
+            delay = retry_after_seconds(r)
+            delay = 1 if delay is None else delay
+            account_cooldowns[account] = time.monotonic() + delay
+        return r
 
 
 @app.get("/api/config")
@@ -816,15 +862,18 @@ async def search(request: Request):
     wire = {
         "endpoint": f"{call.method} {redact_url(call.url)}",
         "request": call.body if call.body is not None else redact_params(call.url),
-        "response": shorten(data) if data is not None else r.text[:4000],
+        "response": shorten(redact(data)) if data is not None else redact(r.text)[:4000],
     }
     if not r.ok:
         error = search_error(p, r.status, data, r.text)
         print(f"[{p.id}] {r.status} {error}")
-        return reply({"ok": False, "provider": p.id, "status": r.status, "latencyMs": r.timing["totalMs"], "timing": r.timing, "error": error, **wire})
+        return reply({"ok": False, "provider": p.id, "status": r.status, "latencyMs": r.timing["totalMs"], "timing": r.timing,
+                      "error": error, **rate_limit_info(r), **wire})
 
-    parsed = [x for x in SERVICES[p.service].parse(data, q) if isinstance(x.get("url"), str)]
-    results = [result_of(x, q) for x in parsed[:q.count]]
+    try:
+        results = search_results(p, q, data)
+    except SearchResponseError as exc:
+        return reply({"ok": False, "provider": p.id, "status": r.status, "error": f"Invalid search response: {exc}", **wire})
     context_chars = sum(len(x["content"]) for x in results)
 
     print(f"[{p.id}] {r.status} {r.timing['totalMs']}ms {len(results)} results {context_chars} chars")
@@ -859,19 +908,28 @@ async def speedtest(request: Request):
     q = query_of(body)
 
     latencies, cost = [], 0.0
-    # The first call opens the connection and is not counted, so every measured call runs on a warm socket.
+    def progress():
+        return {"provider": p.id, "latencies": latencies, "requestedRuns": n, "cost": cost,
+                "roundTripMs": upstream.round_trips.get(safe_host(p.base_url))}
+
+    # Exclude the warm-up; later calls may still reconnect if the service closes a socket.
     for i in range(n + 1):
         try:
             _, r = await run_search(p, q)
         except UpstreamError as exc:
-            return reply({"ok": False, "provider": p.id, "latencies": latencies, "error": f"Could not reach {safe_host(p.base_url)}: {exc}"})
+            return reply({"ok": False, **progress(), "error": f"Could not reach {safe_host(p.base_url)}: {exc}"})
         if not r.ok:
-            return reply({"ok": False, "provider": p.id, "latencies": latencies, "status": r.status, "error": search_error(p, r.status, r.data, r.text)})
+            return reply({"ok": False, **progress(), "status": r.status, **rate_limit_info(r),
+                          "error": search_error(p, r.status, r.data, r.text)})
+        try:
+            search_results(p, q, r.data)
+        except SearchResponseError as exc:
+            return reply({"ok": False, **progress(), "status": r.status, "error": f"Invalid search response: {exc}"})
         if i > 0:
             latencies.append(r.timing["totalMs"])
         cost += search_cost(p, r.data)
     print(f"[{p.id}] speed test {n} runs: {', '.join(map(str, latencies))} ms")
-    return reply({"ok": True, "provider": p.id, "latencies": latencies, "roundTripMs": upstream.round_trips.get(safe_host(p.base_url)), "cost": cost})
+    return reply({"ok": True, **progress()})
 
 
 @app.post("/api/relevance")
@@ -907,7 +965,8 @@ async def relevance(request: Request):
         r = await grade_with_decision(next(d for d in DECISION_JUDGES if d.id == judge["id"]), text, docs)
     latency = int((time.perf_counter() - started) * 1000 + 0.5)
     if not r["ok"]:
-        return reply({"ok": False, "judge": judge["id"], "status": r.get("status"), "error": r["error"]})
+        return reply({"ok": False, "judge": judge["id"], "status": r.get("status"), "error": r["error"],
+                      **({"retryAfterSeconds": r["retryAfterSeconds"]} if "retryAfterSeconds" in r else {})})
     grades = r["grades"]
 
     batches = f" in {r['requests']} requests" if r["requests"] > 1 else ""
@@ -926,7 +985,7 @@ async def relevance(request: Request):
 
 
 def upstream_error(key_var: str, url_var: str, status: int, data, text: str, model: str = "", model_var: str = "") -> str:
-    msg = upstream_message(status, data, text)
+    msg = upstream_message(status, redact(data), redact(text))
     if status in (401, 403):
         hint = f" Check {key_var} in .env."
     elif status == 404:
@@ -934,12 +993,32 @@ def upstream_error(key_var: str, url_var: str, status: int, data, text: str, mod
     elif status == 402:
         hint = " The account is out of credits."
     elif status == 429:
-        hint = " Rate limit or quota reached. Wait a moment and try again."
+        hint = " Rate limit or quota reached."
     elif model and status in (400, 422) and re.search(r"model|deployment", msg, re.I):
         hint = f' Check that "{model}" ({model_var}) is the right deployment name.'
     else:
         hint = ""
-    return with_hint(msg, hint)
+    return redact(with_hint(msg, hint))
+
+
+def retry_after_seconds(r: Reply) -> int | None:
+    """Retry-After permits seconds or an HTTP date; invalid values do not become cooldowns."""
+    raw = next((v for k, v in r.headers.items() if k.lower() == "retry-after"), None)
+    if not isinstance(raw, str):
+        return None
+    seconds = num(raw) if raw.strip() else None
+    if seconds is None:
+        try:
+            date = parsedate_to_datetime(raw)
+            seconds = (date - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return max(0, math.ceil(seconds))
+
+
+def rate_limit_info(r: Reply) -> dict:
+    seconds = retry_after_seconds(r) if r.status == 429 else None
+    return {"retryAfterSeconds": seconds} if seconds is not None else {}
 
 
 # ───────────────────────── helpers ─────────────────────────
@@ -956,32 +1035,36 @@ def first(r: dict, *keys):
 
 
 def records(data, *keys) -> list[dict]:
-    """The first of these fields that is a list, keeping only its objects."""
+    """Read a result array without turning a malformed envelope or row into an empty search."""
+    if not isinstance(data, dict):
+        raise SearchResponseError("Expected a result object")
     for k in keys:
-        value = dig(data, k)
-        if isinstance(value, list):
-            return [r for r in value if isinstance(r, dict)]
-    return []
+        if k in data:
+            value = data[k]
+            if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
+                raise SearchResponseError(f"Expected {k} to be an array of result objects")
+            return value
+    raise SearchResponseError(f"Missing search results ({', '.join(keys)})")
 
 
 def pick_date(r: dict, fields: list[tuple[str, str]]) -> dict:
-    """The first date field present, with what kind of date it is (published, updated, or crawled)."""
+    """The first valid date, so malformed metadata cannot hide a usable fallback."""
     for key, kind in fields:
-        value = r.get(key)
-        if isinstance(value, str) and value.strip():
-            return {"date": as_utc(value.strip()), "dateKind": kind}
+        date = display_date(r.get(key))
+        if date:
+            return {"date": date, "dateKind": kind}
     return {"date": None, "dateKind": None}
 
 
 def iso(dt: datetime) -> str:
     """An ISO date-time in UTC with milliseconds, as the browser's Date.toISOString() writes it."""
-    dt = dt.astimezone(timezone.utc)
+    dt = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
     return f"{dt:%Y-%m-%dT%H:%M:%S}.{dt.microsecond // 1000:03d}Z"
 
 
 def calendar_day(year: int, month: int, day: int) -> datetime:
-    """Midnight UTC; a day past the end of the month rolls into the next, as Date.UTC does."""
-    return datetime(year, month, 1, tzinfo=timezone.utc) + timedelta(days=day - 1)
+    """Midnight UTC, rejecting impossible calendar dates."""
+    return datetime(year, month, day, tzinfo=timezone.utc)
 
 
 def url_date(url: str) -> dict | None:
@@ -994,7 +1077,10 @@ def url_date(url: str) -> dict | None:
     def make(year: int, month: int, day: int | None = None):
         if not (1 <= month <= 12 and (day is None or 1 <= day <= 31) and year >= 1995):
             return None
-        t = calendar_day(year, month, day or 1)
+        try:
+            t = calendar_day(year, month, day or 1)
+        except ValueError:
+            return None
         if t > datetime.now(timezone.utc) + timedelta(days=1):
             return None
         return {"date": iso(t), **({"month": True} if day is None else {})}
@@ -1009,30 +1095,37 @@ def url_date(url: str) -> dict | None:
     return make(int(month[1]), int(month[2])) if month else None
 
 
-def as_utc(s: str) -> str:
-    """A date-time with no zone (Web IQ's lastUpdatedAt) would be read in the viewer's local time; treat it as UTC."""
-    return f"{s}Z" if re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?", s) else s
-
-
 # Google shows "3 days ago" for recent pages; display_date turns that into an ISO date so it sorts and ages like the others.
 AGO_SECONDS = {
     "min": 60, "minute": 60, "hour": 3600, "hr": 3600, "day": 86400, "week": 604800, "month": 2592000, "year": 31536000,
     "分钟": 60, "小时": 3600, "天": 86400, "周": 604800, "个月": 2592000, "年": 31536000,
+    "分": 60, "時間": 3600, "日": 86400, "週間": 604800, "か月": 2592000, "ヶ月": 2592000,
+    "minuten": 60, "stunden": 3600, "tagen": 86400, "wochen": 604800, "monaten": 2592000, "jahren": 31536000,
+    "stunde": 3600, "tag": 86400, "woche": 604800, "monat": 2592000, "jahr": 31536000,
 }
 DAY_FORMATS = ("%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y", "%b %d %Y", "%Y-%m-%d", "%m/%d/%Y", "%d.%m.%Y")
 
 
 def display_date(s) -> str | None:
-    if not isinstance(s, str) or not s.strip():
+    """Normalize dates without depending on the server timezone or failing a result on bad metadata."""
+    if not isinstance(s, str) or not s.strip() or len(s) > 200:
         return None
     s = s.strip()
-    ago = re.search(r"(\d+)\s*(minute|min|hour|hr|day|week|month|year)s?\s+ago", s, re.I) or re.search(r"(\d+)\s*(分钟|小时|天|周|个月|年)前", s)
+    ago = (re.search(r"(\d+)\s*(minute|min|hour|hr|day|week|month|year)s?\s+ago", s, re.I)
+           or re.search(r"(\d+)\s*(分钟|小时|天|周|个月|年|分|時間|日|週間|か月|ヶ月)前", s)
+           or re.search(r"vor\s+(\d+)\s+(Minuten?|Stunden?|Tagen|Tag|Wochen?|Monaten|Monat|Jahren|Jahr)\b", s, re.I))
     if ago:
-        return iso(datetime.now(timezone.utc) - timedelta(seconds=int(ago[1]) * AGO_SECONDS[ago[2].lower()]))
+        try:
+            return iso(datetime.now(timezone.utc) - timedelta(seconds=int(ago[1]) * AGO_SECONDS[ago[2].lower()]))
+        except (ValueError, OverflowError):
+            return None
     # An absolute date ("Jul 25, 2025", "2025年7月25日") is a calendar day; store it as that day in UTC like the other services.
     zh = re.search(r"(\d{4})年(\d{1,2})月(\d{1,2})日", s)
     if zh:
-        return iso(calendar_day(int(zh[1]), int(zh[2]), int(zh[3])))
+        try:
+            return iso(calendar_day(int(zh[1]), int(zh[2]), int(zh[3])))
+        except ValueError:
+            return None
     for fmt in DAY_FORMATS:
         try:
             parsed = datetime.strptime(s, fmt)
@@ -1041,10 +1134,9 @@ def display_date(s) -> str | None:
         return iso(datetime(parsed.year, parsed.month, parsed.day, tzinfo=timezone.utc))
     try:
         parsed = datetime.fromisoformat(s.replace("Z", "+00:00"))
-    except ValueError:
-        return s
-    local = parsed.astimezone() if parsed.tzinfo else parsed
-    return iso(datetime(local.year, local.month, local.day, tzinfo=timezone.utc))
+        return iso(parsed)
+    except (ValueError, OverflowError):
+        return None
 
 
 def strip_tags(s):
@@ -1110,16 +1202,44 @@ def normalize_url(raw) -> str:
     return f"{host}{u.path.rstrip('/')}{'?' + query if query else ''}"
 
 
-SECRET_PARAM = r"key|api_key|apikey|token"
+SECRET_PARAM = r"key|api[-_]?key|x-api[-_]?key|token|access_token|authorization|x-subscription-token"
+
+
+def redact(value):
+    """Remove credentials before truncation, logging, or returning any upstream-derived data."""
+    if isinstance(value, dict):
+        return {redact(k): "…" if isinstance(k, str) and re.fullmatch(SECRET_PARAM, k, re.I) else redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact(v) for v in value]
+    if not isinstance(value, str):
+        return value
+    secrets = {p.api_key for p in PROVIDERS} | {MODEL_API_KEY} | {d.api_key for d in DECISION_JUDGES}
+    for secret in sorted((s for s in secrets if s), key=len, reverse=True):
+        for escaped in {secret, json.dumps(secret, ensure_ascii=False)[1:-1], json.dumps(secret)[1:-1]}:
+            value = value.replace(escaped, "…")
+        for encoded in {quote(secret, safe=""), quote_plus(secret)} - {secret}:
+            value = re.sub(re.escape(encoded), "…", value, flags=re.I)
+    return re.sub(rf"([?&](?:{SECRET_PARAM})=)[^&\s\"'<>]+", r"\1…", value, flags=re.I)
+
+
+def reply(data, status=200):
+    """The browser receives only sanitized data, including normalized results and exception messages."""
+    return json_reply(redact(data), status)
+
+
+def response_preview(r: Reply) -> str:
+    data = r.data
+    text = json.dumps(redact(data), ensure_ascii=False) if data is not None else redact(r.text)
+    return text[:800]
 
 
 def redact_url(url: str) -> str:
-    return re.sub(rf"([?&](?:{SECRET_PARAM})=)[^&]+", r"\1…", url, flags=re.I)
+    return redact(url)
 
 
 def redact_params(url: str) -> dict:
     query = url.split("?", 1)[1] if "?" in url else ""
-    return {k: "…" if re.fullmatch(SECRET_PARAM, k, re.I) else v for k, v in parse_qsl(query, keep_blank_values=True)}
+    return redact(dict(parse_qsl(query, keep_blank_values=True)))
 
 
 # ───────────────────────── start ─────────────────────────
@@ -1132,4 +1252,4 @@ if __name__ == "__main__":
     for j in judge_list():
         where = f"{j['host']}  model {j['model']}" if j["ready"] else f"⚠ {'; '.join(j['problems'])}"
         lines.append(f"▸ {'Judge: ' + j['label']:<30} {where}{'  (default)' if j['id'] == DEFAULT_JUDGE else ''}")
-    serve(app, PORT, ROOT / "public", lines)
+    serve(app, PORT, ROOT / "public", redact(lines))

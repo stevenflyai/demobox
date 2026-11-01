@@ -24,4 +24,4 @@ build-backend = "hatchling.build"
 packages = ["src/demokit"]
 
 [tool.pytest.ini_options]
-testpaths = ["webiq"]
+testpaths = ["tests", "webiq"]

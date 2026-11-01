@@ -54,7 +54,7 @@ class Harness:
             return Reply(200, json.dumps(reply(body)), {"totalMs": 1})
 
         self.server.send = send
-        self.client = TestClient(self.server.app)
+        self.client = TestClient(self.server.app, base_url="http://localhost")
 
     def grade(self, lanes, judge="llm") -> dict:
         response = self.client.post("/api/relevance", json={"judge": judge, "question": "What is the answer?", "lanes": lanes})

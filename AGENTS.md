@@ -70,6 +70,8 @@ Keep new demos consistent with the existing ones:
 - **FastAPI, no build step.** `server.py` is a FastAPI app built with `demokit.create_app()`; the page is static HTML + ES modules in `public/`, served by `demokit.serve()`. All servers share the dependencies in the root `pyproject.toml`; add one only when nothing there or in the standard library will do.
 - **Shared code lives in `src/demokit/`.** Use `load_env`, `read_json`, `reply`, `Upstream`, `auth_headers`, `parse_url`/`safe_host`/`origin`, `upstream_message`/`with_hint`, `key_missing`, `num`, `dig`. A helper used by one demo stays in that demo's `server.py`.
 - **Secrets stay on the server.** Keys come from the demo's `.env` (read by `demokit.load_env`, no python-dotenv; real environment variables win). The browser only talks to `localhost`; the server proxies to the service and never returns keys. Commit `.env.example`, never `.env`.
+- **Local access only.** `serve` binds to loopback; `create_app` validates local Host headers and same-origin HTTP/WebSocket requests. Use `Content-Type: application/json` for JSON routes. Test clients must use a localhost base URL (and an explicit localhost WebSocket URL), not `testserver`.
+- **No automatic retries for billable work.** `Upstream.send` sends once by default. Only known unbilled GET/HEAD requests may set `retry=True`; POST requests are never automatically replayed.
 - **Same server skeleton.** Module docstring listing the routes → config (with the endpoint resolver it needs) → domain logic → http routes → helpers → `if __name__ == "__main__": serve(...)` with the banner. `serve` prints a clear message and exits when the port is busy.
 - **Keep the wire format the page expects.** Response JSON keys are camelCase (`latencyMs`, `notConfigured`) even though Python names are snake_case; every failure is `{"error": message}` (with `ok: false` on the demo routes).
 - **`GET /api/config` is required.** Return at least `{ "ready": boolean, "problems": string[] }` plus whatever the page needs to show (model, host). The hub uses it to tell *running*, *needs setup*, and *stopped* apart.
@@ -89,7 +91,7 @@ Keep new demos consistent with the existing ones:
 
 ## Checking changes
 
-Only `webiq/` has automated tests (`uv run pytest` from the repo root); they load a fresh copy of the server with a fixed environment, mock every upstream call, and need no `.env`. Add or update a test there when changing relevance grading, dedup, or scoring. Before calling any change done:
+Run `uv run pytest` from the repo root. `tests/` covers shared access controls and transport retry safety with mocks and a loopback server; `webiq/` covers relevance with isolated configuration and mocked upstream calls. No tests need keys or external network access. Add or update tests when changing shared request behavior or relevance grading, dedup, or scoring. Before calling any change done:
 
 - `python -m py_compile <file>` on every changed Python file (the code must also run on Python 3.10: no backslashes or reused quotes inside f-string braces).
 - Run the tests above.

@@ -47,6 +47,10 @@ Every demo reads its own `.env` (see its `.env.example` for every setting). Endp
 
 Keys stay on the server. The browser only talks to `localhost`; each demo's server calls the service and never returns keys to the page. `.env` files are git-ignored. Commit `.env.example`, never `.env`.
 
+The hub and demos bind only to loopback. They reject non-local Host headers and cross-origin HTTP/WebSocket requests; JSON APIs require `Content-Type: application/json`. Hub embedding and local command-line calls still work. Direct LAN access is not supported.
+
+Service requests are sent once, so a lost response cannot silently repeat a billable operation. Only the decision demo's keyless connection warm-up opts into one stale-connection retry.
+
 ## Layout
 
 ```
@@ -64,7 +68,7 @@ demobox/
 
 ## Tests
 
-The Web IQ demo has relevance-scoring regression tests. They use mocked responses, so they need no keys or network:
+Tests cover local HTTP/WebSocket access controls, transport retry safety, and Web IQ relevance scoring. They use mocks and a loopback server, so they need no keys or external network:
 
 ```bash
 uv run pytest
