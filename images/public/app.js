@@ -1,7 +1,8 @@
 // Image models demo: send one prompt to every selected model in parallel, then compare the images side by side
 // with their time, checklist score (ticked by hand or by the judge), quality rating, and cost.
 
-import { SCENARIOS } from './scenarios.js';
+import { GROUPS, SCENARIOS } from './scenarios.js';
+import { onHubLanguage } from '/shared/embed.js';
 import { t, lang, setLang, applyStatic, LANGS } from './i18n.js';
 
 const $ = (id) => document.getElementById(id);
@@ -18,6 +19,7 @@ const els = {
   sizeNote: $('sizeNote'),
   modelPicks: $('modelPicks'),
   runBtn: $('runBtn'),
+  stopBtn: $('stopBtn'),
   repeat: $('repeat'),
   notice: $('notice'),
   judgeTools: $('judgeTools'),
@@ -47,9 +49,11 @@ let judge = null;     // { ready, model, host, problems }
 let sizes = null;     // { standard: { '1:1': [w, h], … }, large: … }
 let qualities = FALLBACK_QUALITIES; // GPT-Image quality levels, from /api/config
 let picks = null;     // Set of provider ids to run; null until the draft or config sets it
-let runs = {};        // providerId → { status: off|skipped|running|done|error, images: [], selected, error, wire, since }
+let known = [];       // models listed when the picks were saved: a model added since then starts ticked
+let runs = {};        // providerId → { status: off|skipped|running|done|stopped|error, images: [], selected, error, wire, since }
 let ran = null;       // settings of the last run, so editing the form doesn't change the results
 let running = false;
+let stopper = new AbortController(); // aborts every request in flight, generation and judging
 let ticker = null;
 let lbIndex = 0;
 const lastHtml = new WeakMap(); // last markup per element, so unchanged parts (and their images) aren't rebuilt
@@ -61,7 +65,8 @@ async function init() {
   for (const [code, name] of Object.entries(LANGS)) els.lang.append(new Option(name, code));
   els.lang.value = lang;
   els.lang.addEventListener('change', () => switchLang(els.lang.value));
-  for (const s of SCENARIOS) els.preset.append(new Option(scenarioTitle(s), s.id));
+  onHubLanguage((next) => { if (next !== lang && LANGS[next]) { els.lang.value = next; switchLang(next); } });
+  fillPresets();
   fillSelects();
 
   const draft = loadDraft();
@@ -75,7 +80,10 @@ async function init() {
     els.grounding.checked = draft.grounding === true;
     els.autoJudge.checked = draft.autoJudge !== false;
     if (['1', '2', '3'].includes(String(draft.repeat))) els.repeat.value = String(draft.repeat);
-    if (Array.isArray(draft.picks)) picks = new Set(draft.picks);
+    if (Array.isArray(draft.picks)) {
+      picks = new Set(draft.picks);
+      known = draft.known ?? ['flare', 'sunburst', 'mai', 'maiflash']; // drafts saved before the 2.7 models
+    }
   } else {
     loadScenario(SCENARIOS[0]);
     els.quality.value = 'high';
@@ -96,6 +104,7 @@ async function init() {
     saveDraft();
   });
   els.runBtn.addEventListener('click', run);
+  els.stopBtn.addEventListener('click', stopRequests);
   els.judgeBtn.addEventListener('click', judgeAll);
   els.gallery.addEventListener('click', onGalleryClick);
   setupLightbox();
@@ -111,7 +120,8 @@ async function init() {
     showNotice(t('notice.unreachable'));
     return;
   }
-  if (!picks) picks = new Set(providers.filter((p) => p.ready).map((p) => p.id));
+  picks ??= new Set();
+  for (const p of providers) if (p.ready && !known.includes(p.id)) picks.add(p.id);
   renderProviders();
   renderPicks();
   updateSizeNote();
@@ -124,9 +134,9 @@ async function init() {
 
 function switchLang(next) {
   setLang(next);
-  for (const o of els.preset.options) o.textContent = scenarioTitle(SCENARIOS.find((s) => s.id === o.value));
+  fillPresets();
   fillSelects();
-  if (!running) els.runBtn.textContent = t('btn.run');
+  els.runBtn.textContent = t(running ? 'btn.running' : 'btn.run');
   renderProviders();
   renderPicks();
   updateSizeNote();
@@ -136,6 +146,16 @@ function switchLang(next) {
 // Preset content stays as written (it is the model input); only the titles are translated.
 function scenarioTitle(s) {
   return t(`scenario.${s.id}`, null, s.title);
+}
+
+function fillPresets() {
+  const chosen = els.preset.value || SCENARIOS[0].id;
+  els.preset.replaceChildren(...GROUPS.map((g) => {
+    const group = Object.assign(document.createElement('optgroup'), { label: t(`group.${g}`) });
+    group.append(...SCENARIOS.filter((s) => s.group === g).map((s) => new Option(scenarioTitle(s), s.id)));
+    return group;
+  }));
+  els.preset.value = chosen;
 }
 
 function fillSelects() {
@@ -182,6 +202,7 @@ function saveDraft() {
       autoJudge: els.autoJudge.checked,
       repeat: els.repeat.value,
       picks: picks ? [...picks] : undefined,
+      known: providers.length ? providers.map((p) => p.id) : known,
     }));
   } catch { /* storage unavailable */ }
 }
@@ -210,6 +231,8 @@ async function run() {
     images: [], selected: 0, error: null, wire: null, since: null,
   }]));
 
+  stopRequests(); // judge calls left from the last run would grade images that are no longer shown
+  const { signal } = stopper;
   running = true;
   els.runBtn.disabled = true;
   els.runBtn.textContent = t('btn.running');
@@ -227,9 +250,11 @@ async function run() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ provider: p.id, prompt: ran.prompt, aspect: ran.aspect, size: ran.size, quality: ran.quality, webGrounding: ran.webGrounding }),
+          signal,
         });
         data = await res.json();
       } catch (err) {
+        if (signal.aborted) { r.status = r.images.length ? 'done' : 'stopped'; break; } // finished images stay
         data = { ok: false, error: t('notice.serverError', { msg: err.message }) };
       }
       r.wire = data;
@@ -242,14 +267,16 @@ async function run() {
         usage: data.usage,
         cost: data.cost,
         revisedPrompt: data.revisedPrompt,
+        upscaledFrom: data.upscaledFrom,
         checks: ran.checks.map(() => ({ state: null, by: '', reason: '', judge: null })),
-        judge: null,
+        judge: null,   // checklist grading: { status: running|done|error, error }
+        quality: null, // side-by-side score: { status: running|done|error, score, scores, notes, defects, error }
         stars: 0,
       };
       r.images.push(img);
       r.selected = r.images.length - 1;
       if (i === repeat - 1) r.status = 'done';
-      if (els.autoJudge.checked && judge?.ready) judgeImage(img);
+      if (els.autoJudge.checked && judge?.ready) judgeImage(img, signal);
     }
     r.since = null;
     render();
@@ -257,6 +284,7 @@ async function run() {
 
   running = false;
   clearInterval(ticker);
+  if (els.autoJudge.checked) compareRounds(signal);
   els.runBtn.disabled = false;
   els.runBtn.textContent = t('btn.run');
   render();
@@ -264,6 +292,11 @@ async function run() {
   // A validation error is the same for every model, so show it once above the results.
   const failed = chosen.map((p) => runs[p.id]).filter((r) => r.status === 'error' && !r.wire?.status && !r.wire?.endpoint);
   if (failed.length && failed.length === chosen.length) showNotice(failed[0].error);
+}
+
+function stopRequests() {
+  stopper.abort();
+  stopper = new AbortController();
 }
 
 // Live seconds counter on every image still generating; the final number comes from the server.
@@ -277,10 +310,11 @@ function tick() {
 
 // ───────────────────────── judge ─────────────────────────
 
-// The judge sees the prompt, the checklist, and the image, but not which model made it.
-async function judgeImage(img) {
-  if (!judge?.ready || img.judge?.status === 'running') return;
+// The judge never learns which model made an image. It grades each checklist as soon as its image arrives.
+async function judgeImage(img, signal = stopper.signal) {
+  if (!judge?.ready || signal.aborted || img.judge?.status === 'running') return;
   const spec = ran;
+  if (!spec.checks.length) return;
   img.judge = { status: 'running' };
   render();
   let data;
@@ -289,15 +323,17 @@ async function judgeImage(img) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ imageId: img.id, prompt: spec.prompt, checks: spec.checks }),
+      signal,
     });
     data = await res.json();
   } catch (err) {
+    if (signal.aborted) { img.judge = null; return render(); } // back to "not judged", so it can be judged later
     data = { ok: false, error: t('notice.serverError', { msg: err.message }) };
   }
   if (!data.ok) {
     img.judge = { status: 'error', error: data.error };
   } else {
-    img.judge = { status: 'done', quality: data.quality, notes: data.notes, latencyMs: data.latencyMs };
+    img.judge = { status: 'done' };
     data.checks.forEach((verdict, i) => {
       const c = img.checks[i];
       if (!verdict || !c) return;
@@ -309,28 +345,69 @@ async function judgeImage(img) {
   render();
 }
 
+// Quality is scored side by side, because images judged one at a time nearly all get the same score. So it waits until
+// every model has finished; with several runs, the first images are compared with each other, then the second ones.
+async function compareRounds(signal = stopper.signal) {
+  if (!judge?.ready || running) return;
+  const all = providers.map((p) => runs[p.id]?.images ?? []);
+  const rounds = Array.from({ length: Math.max(0, ...all.map((x) => x.length)) }, (_, i) => all.map((x) => x[i]).filter(Boolean));
+  await Promise.all(rounds.filter((r) => r.some((img) => !['done', 'running'].includes(img.quality?.status))).map((r) => compareImages(r, signal)));
+}
+
+async function compareImages(round, signal) {
+  if (signal.aborted) return;
+  const set = (quality) => { for (const img of round) img.quality = quality(img); render(); };
+  set(() => ({ status: 'running' }));
+  let data;
+  try {
+    const res = await fetch('/api/compare', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageIds: round.map((img) => img.id), prompt: ran.prompt }),
+      signal,
+    });
+    data = await res.json();
+  } catch (err) {
+    if (signal.aborted) return set(() => null);
+    data = { ok: false, error: t('notice.serverError', { msg: err.message }) };
+  }
+  set((img) => {
+    const q = data.ok && data.images.find((x) => x.id === img.id);
+    return q ? { status: 'done', score: q.quality, scores: q.scores, notes: q.notes, defects: q.defects } : { status: 'error', error: data.error };
+  });
+}
+
+const needsChecks = (img) => ran.checks.length > 0 && !['done', 'running'].includes(img.judge?.status);
+
 async function judgeAll() {
-  const queue = providers.flatMap((p) => runs[p.id]?.images ?? []).filter((img) => !['done', 'running'].includes(img.judge?.status));
+  const { signal } = stopper;
+  const queue = providers.flatMap((p) => runs[p.id]?.images ?? []).filter(needsChecks);
+  compareRounds(signal);
   await Promise.all(Array.from({ length: Math.min(JUDGE_CONCURRENCY, queue.length) }, async () => {
-    while (queue.length) await judgeImage(queue.shift());
+    while (queue.length && !signal.aborted) await judgeImage(queue.shift(), signal);
   }));
+}
+
+function judging() {
+  return providers.some((p) => runs[p.id]?.images.some((img) => [img.judge?.status, img.quality?.status].includes('running')));
 }
 
 function updateJudgeTools() {
   els.judgeTools.hidden = !judge?.ready;
   if (!judge?.ready) return;
   const all = providers.flatMap((p) => runs[p.id]?.images ?? []);
-  const busy = all.some((img) => img.judge?.status === 'running');
+  const busy = judging();
   els.judgeBtn.textContent = busy ? t('judge.running') : t('judge.btn', { model: judge.model });
-  els.judgeBtn.disabled = busy || !all.some((img) => img.judge?.status !== 'done');
+  els.judgeBtn.disabled = busy || !all.some((img) => needsChecks(img) || (!running && img.quality?.status !== 'done'));
   els.judgeTools.title = t('judge.title');
 }
 
 // ───────────────────────── interaction ─────────────────────────
 
 function onGalleryClick(e) {
-  const el = e.target.closest('[data-check],[data-star],[data-thumb],[data-zoom],[data-judge]');
+  const el = e.target.closest('[data-check],[data-star],[data-thumb],[data-zoom],[data-judge],[data-compare]');
   if (!el) return;
+  if (el.dataset.compare != null) return compareRounds();
   const action = ['check', 'star', 'thumb', 'zoom', 'judge'].find((k) => el.dataset[k] != null);
   const [pid, idx, extra] = el.dataset[action].split(':');
   const r = runs[pid];
@@ -395,7 +472,7 @@ function showLightbox(at) {
     sec(img.latencyMs),
     img.width ? `${img.width}×${img.height}` : '',
     rated ? t('lb.checks', { pass: passed, total: img.checks.length }) : '',
-    img.judge?.status === 'done' ? t('lb.quality', { q: img.judge.quality }) : '',
+    img.quality?.score != null ? t('lb.quality', { q: img.quality.score }) : '',
   ].filter(Boolean).join(' · ');
   const multi = items.length > 1;
   els.lbPrev.hidden = !multi;
@@ -431,10 +508,12 @@ function render() {
   els.score.hidden = !has;
   els.protocolSection.hidden = !has;
   updateJudgeTools();
+  els.stopBtn.hidden = !running && !judging();
   if (!has) return;
 
   const shown = providers.filter((p) => runs[p.id] && runs[p.id].status !== 'skipped');
   els.score.style.setProperty('--cols', shown.length);
+  els.gallery.dataset.many = shown.length > 4;
   setHtml(els.score, scoreboard(shown));
 
   const cards = shown.map((p) => {
@@ -471,6 +550,12 @@ function scoreboard(shown) {
   const mostFollowed = live.every((p) => s[p.id].rated > 0) ? best('ratio', false) : null;
   const topQuality = best('quality', false);
   const topStars = best('stars', false);
+  const place = (st) => {
+    const scores = live.map((p) => s[p.id].quality);
+    if (scores.length < 2 || scores.includes(null)) return '';
+    const tied = scores.filter((q) => q === st.quality).length > 1;
+    return t(tied ? 'score.placeTied' : 'score.place', { n: 1 + scores.filter((q) => q > st.quality).length, of: scores.length });
+  };
   const cheapest = best('cost', true);
 
   const head = `<div class="sc corner"></div>` + shown.map((p) => `
@@ -482,6 +567,7 @@ function scoreboard(shown) {
     let body;
     if (r.status === 'off') body = `<span class="muted">${t('head.notConfigured')}</span>`;
     else if (!st.n && r.status === 'error') body = `<span class="err">${r.wire?.status ? `HTTP ${r.wire.status}` : t('head.failed')}</span>`;
+    else if (!st.n && r.status === 'stopped') body = `<span class="muted">${t('cell.stopped')}</span>`;
     else if (!st.n) body = `<span class="skeleton small" aria-label="${t('cell.waiting')}"></span>`;
     else body = cell(p, st);
     return `<div class="sc sc-val p-${p.id}"><span class="sc-tag"><span class="swatch" aria-hidden="true"></span>${esc(p.label)}</span>${body}</div>`;
@@ -502,8 +588,8 @@ function scoreboard(shown) {
     }) +
     (judge?.ready ? row(t('score.quality'), t('score.qualitySub'), (p, st) =>
       st.quality == null
-        ? val('—', st.judging ? t('score.judging') : t('score.notJudged'))
-        : val(`${st.quality.toFixed(1)}<small> / 10</small>`, st.judging ? t('score.judging') : '', st.quality === topQuality, t('score.best'))) : '') +
+        ? val('—', st.comparing ? t('score.comparing') : t('score.notJudged'))
+        : val(`${st.quality.toFixed(1)}<small> / 10</small>`, st.comparing ? t('score.comparing') : place(st), st.quality === topQuality, t('score.best'))) : '') +
     row(t('score.stars'), t('score.starsSub'), (p, st) =>
       st.stars == null ? val('—', t('score.notRated')) : val(`★ ${st.stars.toFixed(1)}`, '', st.stars === topStars, t('score.best'))) +
     row(t('score.cost'), t('score.costSub'), (p, st) => {
@@ -524,7 +610,7 @@ function stats(p) {
       if (c.state === 'pass') pass++;
     }
   }
-  const judged = imgs.filter((i) => i.judge?.status === 'done').map((i) => i.judge.quality);
+  const judged = imgs.map((i) => i.quality?.score).filter((q) => q != null);
   const starred = imgs.filter((i) => i.stars > 0).map((i) => i.stars);
   const costs = imgs.map((i) => i.cost).filter((c) => c != null);
   const outs = imgs.map((i) => i.usage?.output).filter((c) => c != null);
@@ -539,6 +625,7 @@ function stats(p) {
     ratio: rated ? pass / rated : null,
     quality: judged.length ? avg(judged) : null,
     judging: imgs.some((i) => i.judge?.status === 'running'),
+    comparing: imgs.some((i) => i.quality?.status === 'running'),
     stars: starred.length ? avg(starred) : null,
     cost: costs.length ? avg(costs) : null,
     outTokens: outs.length ? avg(outs) : null,
@@ -567,6 +654,8 @@ function renderCard(el, p) {
       </button>`;
   } else if (r.status === 'running') {
     shot = `<div class="shot pending" style="aspect-ratio:${w}/${h}"><span class="elapsed" data-pid="${p.id}">0.0 s</span><span class="muted">${t('cell.generating')}</span></div>`;
+  } else if (r.status === 'stopped') {
+    shot = `<div class="shot empty-shot" style="aspect-ratio:${w}/${h}"><p class="muted">${t('cell.stopped')}</p></div>`;
   } else {
     shot = `<div class="shot empty-shot failed" style="aspect-ratio:${w}/${h}"><p class="err">${esc(r.error || t('cell.failed'))}</p></div>`;
   }
@@ -613,12 +702,17 @@ function cardBody(p, r, img) {
         </li>`;
     }).join('')}</ol>` : `<p class="muted small">${t('card.noChecklist')}</p>`;
 
+  let checked = '';
   let judged = '';
   if (judge?.ready) {
-    const j = img.judge;
-    if (j?.status === 'done') judged = `<span class="q-score"><b>${j.quality}</b>/10</span><span class="q-notes">${esc(j.notes)}</span>`;
-    else if (j?.status === 'running') judged = `<span class="muted">${t('score.judging')}</span>`;
-    else judged = `${j?.status === 'error' ? `<span class="err">${esc(j.error)}</span>` : ''}<button type="button" class="link" data-judge="${p.id}:${idx}">${t('card.judge')}</button>`;
+    const error = (text) => (text ? `<span class="err">${esc(text)}</span>` : '');
+    if (img.judge?.status === 'running') checked = `<span class="muted">${t('score.judging')}</span>`;
+    else if (needsChecks(img)) checked = `${error(img.judge?.error)}<button type="button" class="link" data-judge="${p.id}:${idx}">${t('card.judge')}</button>`;
+    const q = img.quality;
+    if (q?.status === 'done') judged = qualityBody(q);
+    else if (q?.status === 'running') judged = `<span class="muted">${t('score.comparing')}</span>`;
+    else if (running) judged = `<span class="muted">${t('card.compareWaits')}</span>`;
+    else judged = `${error(q?.error)}<button type="button" class="link" data-compare>${t('card.compare')}</button>`;
   }
   const stars = `
     <span class="stars" role="group" aria-label="${t('score.stars')}">${[1, 2, 3, 4, 5].map((n) => `
@@ -633,13 +727,29 @@ function cardBody(p, r, img) {
     ${bar}
     <p class="meta muted">${meta}</p>
     ${mismatch ? `<p class="muted small">${t('card.sizeMismatch')}</p>` : ''}
+    ${img.upscaledFrom ? `<p class="meta muted">${t('card.upscaled', { w: img.upscaledFrom.width, h: img.upscaledFrom.height })}</p>` : ''}
     ${r.status === 'error' ? `<p class="err small">${esc(r.error)}</p>` : ''}
     <h3 class="sub-title">${t('card.checklist')}</h3>
     ${checks}
+    ${checked ? `<div class="quality">${checked}</div>` : ''}
     <h3 class="sub-title">${t('card.quality')}</h3>
     <div class="quality">${judged}</div>
     <div class="rating"><span class="muted">${t('card.yourRating')}</span>${stars}</div>
     ${img.revisedPrompt ? `<details class="revised"><summary>${t('card.revised')}</summary><p>${esc(img.revisedPrompt)}</p></details>` : ''}`;
+}
+
+const SEVERITIES = ['critical', 'major', 'minor'];
+
+function qualityBody(q) {
+  const defects = [...q.defects].sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
+  const counts = SEVERITIES.map((v) => [v, defects.filter((d) => d.severity === v).length]).filter(([, n]) => n);
+  return `
+    <span class="q-score"><b>${q.score}</b>/10${q.scores.length > 1 ? ` · ${t('card.scores', { a: q.scores[0], b: q.scores[1] })}` : ''}</span>
+    <span class="q-notes">${esc(q.notes)}</span>
+    ${defects.length ? `
+      <details class="defects"><summary>${t('card.defects')} ${counts.map(([v, n]) => `${n} ${t(`severity.${v}`)}`).join(', ')}</summary>
+        <ul>${defects.map((d) => `<li><b data-severity="${esc(d.severity)}">${t(`severity.${d.severity}`, null, d.severity)}</b> ${esc(d.where)}: ${esc(d.problem)}</li>`).join('')}</ul>
+      </details>` : `<span class="muted">${t('card.noDefects')}</span>`}`;
 }
 
 function timingText(tm) {
