@@ -28,8 +28,19 @@ def documents(request: dict) -> list[dict]:
     return [{"n": int(re.match(r"\[(\d+)\]", p)[1]), "grade": 3 if "ANSWER_PRESENT" in p else 0} for p in parts if re.match(r"\[\d+\] ", p)]
 
 
-def llm_reply(request, transform=lambda entries: entries):
-    return {"output_text": json.dumps({"grades": transform(documents(request))})}
+def sets(request: dict) -> dict[str, list[int]]:
+    """The document numbers in each lettered set of the LLM judge's input."""
+    return {m[1]: [int(n) for n in re.findall(r"\d+", m[2])] for m in re.finditer(r"^Set ([A-Z]): (.+)$", request["input"], flags=re.M)}
+
+
+def llm_reply(request, transform=lambda entries: entries, transform_sets=lambda entries: entries):
+    """Grades a set by its best document, like a judge that finds no gaps to fill."""
+    found = documents(request)
+    best = {d["n"]: d["grade"] for d in found}
+    return {"output_text": json.dumps({
+        "grades": transform(found),
+        "sets": transform_sets([{"set": letter, "grade": max(best[n] for n in ns)} for letter, ns in sets(request).items()]),
+    })}
 
 
 def decision_reply(request, transform=lambda entries: entries):
@@ -200,8 +211,9 @@ def test_decision_judges_validate_all_parallel_batches_before_scoring(judge):
     valid = Harness(decision_reply)
     result = valid.grade(lanes, judge)
     assert result["ok"] is True
-    assert len(valid.requests) == 2
+    assert [len(r["questions"]) for r in valid.requests] == [20, 10, 3]  # two batches of documents, then the three sets
     assert result["documents"] == 30
+    assert result["answers"] == {"lane0": 3, "lane1": 3, "lane2": 3}
     assert all(item["grade"] == 3 for items in result["lanes"].values() for item in items)
 
     # The 10-question batch drops an answer; the 20-question batch is fine. The whole grading must fail.
@@ -211,3 +223,99 @@ def test_decision_judges_validate_all_parallel_batches_before_scoring(judge):
 
 def test_gpt_decisions_rejects_duplicate_answer_names():
     assert_failed(Harness(lambda request: decision_reply(request, lambda entries: [*entries, entries[0]])).grade(DEFAULT_LANES, "openai"))
+
+
+# ── each service's results read together ──
+
+def answer_lanes():
+    """One useful lane, one useless lane, one empty lane."""
+    return [{"id": "good", "sources": [source(1), source(2, content="Nothing here")]},
+            {"id": "poor", "sources": [source(3, content="Nothing here")]}, {"id": "empty", "sources": []}]
+
+
+@pytest.mark.parametrize("judge,reply", [("llm", llm_reply), *((j, None) for j in JUDGES)])
+def test_every_judge_also_grades_each_services_results_together(judge, reply):
+    def decisions(request):
+        text = request.get("state") or request["input"]
+        useful = {d["n"] for d in documents({"input": text}) if d["grade"] == 3}
+        level = lambda name: 2 if name.startswith("set") else 3 if int(name[3:]) in useful else 0  # noqa: E731
+        return decision_reply(request, lambda entries: [{**e, "probabilities": [float(i == level(e["name"])) for i in range(4)]} for e in entries])
+
+    result = Harness(reply or decisions).grade(answer_lanes(), judge)
+    assert result["ok"] is True
+    assert result["answers"] == {"good": 3 if judge == "llm" else 2, "poor": 0, "empty": 0}
+
+
+def test_a_set_without_a_useful_document_answers_nothing_whatever_the_judge_says():
+    generous = Harness(lambda request: llm_reply(request, transform_sets=lambda entries: [{**e, "grade": 3} for e in entries]))
+    assert generous.grade(answer_lanes())["answers"] == {"good": 3, "poor": 0, "empty": 0}
+
+
+INVALID_SETS = {
+    "absent": lambda entries: None,
+    "missing": lambda entries: entries[1:],
+    "duplicate": lambda entries: [*entries, entries[0]],
+    "unknown": lambda entries: [{**e, "set": "Z"} for e in entries],
+    "out of range": lambda entries: [{**e, "grade": 4} for e in entries],
+    "unhashable": lambda entries: [{**e, "set": [e["set"]]} for e in entries],
+}
+
+
+@pytest.mark.parametrize("transform", INVALID_SETS.values(), ids=INVALID_SETS.keys())
+def test_invalid_set_grades_fail_without_a_score(transform):
+    assert_failed(Harness(lambda request: llm_reply(request, transform_sets=transform)).grade(answer_lanes()))
+
+
+@pytest.mark.parametrize("judge", JUDGES)
+def test_a_decision_judge_failing_on_the_sets_fails_the_run(judge):
+    def reply(request):
+        names = [q["name"] for q in request["questions"]] if isinstance(request["questions"], list) else list(request["questions"])
+        return decision_reply(request, (lambda entries: entries[1:]) if names[0].startswith("set") else (lambda entries: entries))
+    assert_failed(Harness(reply).grade(DEFAULT_LANES, judge))
+
+
+def test_service_names_never_reach_the_judge():
+    harness = Harness()
+    harness.grade([{"id": "webiq", "sources": [source(1)]}, {"id": "tavily", "sources": [source(2)]}])
+    assert not re.search("webiq|tavily", json.dumps(harness.requests), re.I)
+
+
+# ── decision judges have a size limit ──
+
+@pytest.mark.parametrize("text,k", [("ANSWER_PRESENT plain words " * 150, 10), ("ANSWER_PRESENT 中文内容" * 100, 5), ("ANSWER_PRESENT " + "中文内容" * 1000, 10)],
+                         ids=["long English", "Chinese", "longest Chinese"])
+def test_large_inputs_are_split_to_fit_and_every_document_is_graded_whole(text, k):
+    harness = Harness(decision_reply)
+    lanes = [{"id": f"lane{lane}", "sources": [source(lane * 10 + i, content=f"{lane}-{i} {text}") for i in range(k)]} for lane in range(8)]
+    result = harness.grade(lanes, "jev")
+    assert result["ok"] is True and result["documents"] == 8 * k
+    assert set(result["answers"].values()) == {3}
+    estimate, limit = harness.server.estimate_tokens, harness.server.DECISION_TOKENS
+    for request in harness.requests:
+        assert estimate(request["state"]) + len(request["questions"]) * harness.server.QUESTION_TOKENS <= limit * 1.02
+        graded = [int(name[3:]) for name in request["questions"] if name.startswith("doc")]
+        shown = {int(p[1:p.index("]")]): p for p in re.split(r"(?=^\[\d+\] )", request["state"], flags=re.M)[1:]}
+        assert all("…" not in shown[n] for n in graded)  # only the other documents are shortened
+        assert not graded or len(shown) == 8 * k  # every document is still there for comparison
+
+
+@pytest.mark.parametrize("status,message", [
+    (400, '{"detail":{"error_type":"max_tokens_exceeded"}}'),
+    (422, "invalid model request: Question prompt exceeds the 32768-token context limit including the decision token"),
+])
+def test_a_size_limit_error_says_what_to_change(status, message):
+    harness = Harness()
+
+    async def send(*args, **kwargs):
+        return Reply(status, json.dumps({"error": {"message": message}}), {"totalMs": 1})
+
+    harness.server.send = send
+    result = harness.grade(DEFAULT_LANES, "jev")
+    assert_failed(result)
+    assert "too long" in result["error"] and "Results" in result["error"] and "_MODEL" not in result["error"]
+
+
+def test_the_rules_define_the_past_week_as_the_last_seven_days():
+    server = Harness().server
+    for rules in (server.RELEVANCE_INSTRUCTIONS, server.decision_instructions(1)):
+        assert re.search("past week.+seven days up to", rules)

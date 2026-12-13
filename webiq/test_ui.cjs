@@ -25,7 +25,7 @@ function ui() {
     t: (key, args = {}) => `${key}${Object.keys(args).length ? ' ' + JSON.stringify(args) : ''}`,
     lang: 'en', LANGS: { en: 'English', zh: '中文' }, SCENARIOS: [],
     setLang(next) { context.lang = next; },
-    performance: { now: () => 0 }, setInterval: () => 1, clearInterval() {},
+    AbortController, performance: { now: () => 0 }, setInterval: () => 1, clearInterval() {},
     fetch: async (url, options) => {
       requests.push({ url, body: JSON.parse(options.body) });
       return { json: async () => ({ ok: true, results: [], latencyMs: 5, contextChars: 0, cost: 0.007 }) };
@@ -127,4 +127,76 @@ test('relevance scoring and useful-date coverage retain their documented semanti
     assert.equal(freshness(result([old,recent],[3,0])).time,Date.parse(old.date));
     assert.equal(freshness(result([{...recent,dateKind:'crawled'}],[3])).ranked,false);
   `);
+});
+
+test('Stop keeps finished searches, skips the judge, and frees the buttons', async () => {
+  const page = ui();
+  const urls = [];
+  page.run("lanes = [{id:'quick',label:'Quick',ready:true},{id:'slow',label:'Slow',ready:true}]; picks = new Set(['quick','slow']); els.judge.value = 'llm';");
+  page.context.fetch = (url, { body, signal }) => {
+    urls.push(url);
+    if (JSON.parse(body).provider === 'quick') return Promise.resolve({ json: async () => ({ ok: true, results: [], latencyMs: 5, contextChars: 0 }) });
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('aborted'))));
+  };
+  const done = page.run('run()');
+  await new Promise(setImmediate);
+  assert.equal(page.element('stopBtn').hidden, false);
+  page.run('stopper.abort()');
+  await done;
+  assert.deepEqual(urls, ['/api/search', '/api/search']);
+  assert.equal(page.run('runs.quick.status'), 'done');
+  assert.equal(page.run('runs.slow.status'), 'stopped');
+  assert.ok(!page.element('board').innerHTML.includes('skeleton'));
+  assert.equal(page.element('stopBtn').hidden, true);
+  assert.equal(page.element('runBtn').disabled, false);
+});
+
+test('every speed row uses the chart\'s columns, so bars share one scale', () => {
+  const css = fs.readFileSync(path.join(__dirname, 'public/styles.css'), 'utf8');
+  assert.match(css, /\.sp-row \{[^}]*grid-template-columns: subgrid/);
+});
+
+// Relevance results as the page stores them: an answer level plus one grade per result.
+const GRADED = `
+  els.judge.value = 'llm'; ran = { query: 'Question', count: 3, judge: 'llm' };
+  const give = (id, answer, grades) => { runs[id] = { status: 'done', search: { ok: true, results: grades.map(() => ({})), latencyMs: 5, contextChars: 1 }, rel: { ok: true, answer, items: grades.map(grade => ({ grade })) } }; };
+  lanes = ['a','b','c','d'].map(id => ({ id, label: id.toUpperCase(), ready: true, snippetsOnly: id === 'd' }));
+`;
+const row = (html, id) => html.split('<div class="b-row lane-').find((x) => x.startsWith(`${id}"`));
+
+test('services at the same answer level tie, whatever their per-result scores', () => {
+  const page = ui();
+  const html = page.run(`${GRADED} give('a',3,[3,3,3]); give('b',3,[3,1,1]); give('c',2,[2,2,2]); give('d',0,[1,1,1]);
+    ran.relInfo = { judge: null, latencyMs: 1, documents: 12, services: 4 }; board(lanes)`);
+  for (const id of ['a', 'b']) assert.match(row(html, id), /class="v best">answer\.3 <span class="tag ranked"[^>]*>rel\.tie</);
+  for (const id of ['c', 'd']) assert.doesNotMatch(row(html, id), /rel\.tie<|best">answer/);
+  assert.ok(!html.includes('rel.few'));
+  assert.ok(row(html, 'd').includes('lane.snippets') && !row(html, 'a').includes('lane.snippets'));
+});
+
+test('a single top service is best without a tie, and no answers at all highlight nobody', () => {
+  const page = ui();
+  const one = page.run(`${GRADED} give('a',3,[3,3,3]); give('b',2,[3,3,1]); board(lanes.slice(0,2))`);
+  assert.match(row(one, 'a'), /best">answer\.3/);
+  assert.ok(!one.includes('rel.tie<'));
+  const none = page.run("give('a',0,[1,1,1]); give('b',0,[0,0,0]); board(lanes.slice(0,2))");
+  assert.doesNotMatch(none, /best">answer/);
+});
+
+test('sorting by answer uses the per-result score only inside a level', () => {
+  const page = ui();
+  const html = page.run(`${GRADED} give('a',2,[3,3,3]); give('b',3,[3,1,1]); give('c',3,[3,3,1]); sort = { key: 'relevant', dir: 1 }; board(lanes.slice(0,3))`);
+  assert.deepEqual([...html.matchAll(/b-row lane-(\w)/g)].map((m) => m[1]), ['c', 'b', 'a']);
+});
+
+test('grading only a few services warns that outdated answers can go unnoticed', () => {
+  const page = ui();
+  const html = page.run(`${GRADED} give('a',3,[3,3,3]); ran.relInfo = { judge: null, latencyMs: 1, documents: 3, services: 1 }; board(lanes.slice(0,1))`);
+  assert.match(html, /rel\.few \{"n":1\}/);
+});
+
+test('both languages have every answer, tie, and warning text', () => {
+  const text = fs.readFileSync(path.join(__dirname, 'public/i18n.js'), 'utf8');
+  for (const key of ['answer.0', 'answer.1', 'answer.2', 'answer.3', 'rel.detail', 'rel.tie', 'rel.tieTitle', 'rel.few', 'lane.snippets', 'lane.snippetsTitle', 'card.together'])
+    assert.equal(text.split(`'${key}':`).length - 1, 2, key);
 });

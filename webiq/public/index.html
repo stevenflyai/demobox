@@ -5,9 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Web IQ</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='14' cy='14' r='9' fill='none' stroke='%231D4ED8' stroke-width='4'/%3E%3Cpath d='M21 21l7 7' stroke='%231D4ED8' stroke-width='4' stroke-linecap='round'/%3E%3C/svg%3E">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/shared/fonts.css">
   <link rel="stylesheet" href="styles.css">
   <script>if (self !== top) document.documentElement.classList.add('embedded'); // inside the DemoBox hub</script>
 </head>
@@ -74,12 +72,13 @@
       <label class="field judge-field">
         <span data-i18n="judge.label">Relevance judge</span>
         <select id="judge"></select>
-        <small class="muted" data-i18n="judge.hint">Grades every result 0–3 without being told which service returned it.</small>
+        <small class="muted" data-i18n="judge.hint">Grades every result, and each service's results together, without being told which service they came from.</small>
       </label>
 
       <div class="run-row">
         <button id="runBtn" class="btn primary" disabled data-i18n="btn.run">Search all</button>
         <button id="speedBtn" class="btn" disabled data-i18n="btn.speed">Speed test</button>
+        <button id="stopBtn" class="btn" hidden data-i18n="btn.stop" data-i18n-title="btn.stopTitle">Stop</button>
       </div>
       <p id="notice" class="notice" role="alert" hidden></p>
     </section>
@@ -87,7 +86,7 @@
     <section class="results-wrap" aria-labelledby="resultsTitle">
       <div class="results-head">
         <h2 id="resultsTitle" data-i18n="results.title">Results</h2>
-        <p class="legend" data-i18n-html="results.legend">Times are measured on this server. <b>Relevance</b> is graded per result by a judge model that isn't told which service returned it. Click a column to sort.</p>
+        <p class="legend" data-i18n-html="results.legend">Times are measured on this server. <b>Answer</b> is how completely a service's results, read together, answer the question, graded by a judge model that isn't told the service. It compares sources; it doesn't check facts. Click a column to sort.</p>
       </div>
 
       <div id="board" class="board" hidden></div>
@@ -101,7 +100,7 @@
       </section>
 
       <div id="lanes" class="lanes" hidden></div>
-      <p class="empty" id="resultsEmpty" data-i18n-html="results.empty">Pick a question and press <b>Search all</b>. Every service gets the same query in parallel; a judge model that isn't told the source then grades every result.</p>
+      <p class="empty" id="resultsEmpty" data-i18n-html="results.empty">Pick a question and press <b>Search all</b>. Every service gets the same query in parallel; a judge model that isn't told the source then grades the results.</p>
 
       <section class="protocol" id="protocolSection" aria-labelledby="protocolTitle" hidden>
         <h2 id="protocolTitle" data-i18n="protocol.title">On the wire</h2>

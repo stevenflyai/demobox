@@ -2,6 +2,7 @@
 // (graded blind by a judge model), freshness, content returned, and cost; plus a speed test.
 
 import { SCENARIOS } from './scenarios.js';
+import { onHubLanguage } from '/shared/embed.js';
 import { t, lang, setLang, applyStatic, LANGS } from './i18n.js';
 
 const $ = (id) => document.getElementById(id);
@@ -17,6 +18,7 @@ const els = {
   judge: $('judge'),
   runBtn: $('runBtn'),
   speedBtn: $('speedBtn'),
+  stopBtn: $('stopBtn'),
   notice: $('notice'),
   board: $('board'),
   speedSection: $('speedSection'),
@@ -39,6 +41,7 @@ let ran = null;        // settings of the last run
 let speed = null;      // { status, spec, byLane: { id → { status, latencies, roundTripMs, error } } }
 let sort = { key: null, dir: 1 };
 let running = false;
+let stopper = new AbortController(); // aborts the requests of the current search or speed test
 let ticker = null;
 const expanded = new Set(); // "laneId:index" of source snippets opened by the viewer
 const lastHtml = new WeakMap();
@@ -50,6 +53,7 @@ async function init() {
   for (const [code, name] of Object.entries(LANGS)) els.lang.append(new Option(name, code));
   els.lang.value = lang;
   els.lang.addEventListener('change', () => switchLang(els.lang.value));
+  onHubLanguage((next) => { if (next !== lang && LANGS[next]) { els.lang.value = next; switchLang(next); } });
   const groups = new Map();
   for (const s of SCENARIOS) {
     if (!groups.has(s.group)) {
@@ -100,6 +104,7 @@ async function init() {
   });
   els.runBtn.addEventListener('click', run);
   els.speedBtn.addEventListener('click', speedTest);
+  els.stopBtn.addEventListener('click', () => stopper.abort());
   els.board.addEventListener('click', (e) => {
     const th = e.target.closest('[data-sort]');
     if (!th) return;
@@ -115,8 +120,7 @@ async function init() {
 
   renderHeader();
   renderPicks();
-  els.runBtn.disabled = false;
-  els.speedBtn.disabled = false;
+  renderButtons();
   if (!cfg.ready) showNotice(t('notice.noProvider'), 'info');
 }
 
@@ -127,7 +131,8 @@ function switchLang(next) {
   for (const o of els.preset.options) o.textContent = scenarioTitle(SCENARIOS.find((s) => s.id === o.value));
   for (const g of els.preset.querySelectorAll('optgroup')) g.label = t(`group.${g.dataset.group}`, null, g.dataset.group);
   for (const o of els.market.options) o.textContent = t(`market.${o.value}`, null, o.value);
-  if (!running) els.runBtn.textContent = t('btn.run');
+  renderButtons();
+  if (!cfg) return;
   renderJudges();
   renderHeader();
   renderPicks();
@@ -210,22 +215,20 @@ async function run() {
     search: null, rel: null, error: null, since: null,
   }]));
   expanded.clear();
+  stopper = new AbortController();
   running = true;
-  els.runBtn.disabled = true;
-  els.speedBtn.disabled = true;
-  els.runBtn.textContent = t('btn.running');
+  renderButtons();
   ticker = setInterval(tick, 100);
   render();
 
   // Relevance is graded once every search is back, all services in one call.
   await Promise.all(chosen.map(runLane));
-  if (ran.judge) await gradeRelevance(chosen);
+  if (ran.judge && !stopper.signal.aborted) await gradeRelevance(chosen);
+  if (stopper.signal.aborted && !ran.relInfo) ran.judge = null; // stopped before grading: show the searches without it
 
   running = false;
   clearInterval(ticker);
-  els.runBtn.disabled = false;
-  els.speedBtn.disabled = false;
-  els.runBtn.textContent = t('btn.run');
+  renderButtons();
   render();
 }
 
@@ -233,6 +236,11 @@ async function runLane(l) {
   const r = runs[l.id];
   step(r, 'searching');
   const data = await post('/api/search', { provider: l.id, ...ran });
+  if (data.stopped) {
+    r.status = 'stopped';
+    r.since = null;
+    return render();
+  }
   r.search = data;
   if (!data.ok) return fail(r, errorText(data));
   r.status = 'done';
@@ -253,7 +261,7 @@ function fail(r, error) {
   render();
 }
 
-// Grades every result 0-3 without the service names; see /api/relevance.
+// Grades every result, and each service's results together, 0-3 without the service names; see /api/relevance.
 async function gradeRelevance(chosen) {
   const graded = chosen.filter((l) => runs[l.id].search?.ok);
   if (!graded.length) return;
@@ -262,8 +270,9 @@ async function gradeRelevance(chosen) {
     question: ran.query,
     lanes: graded.map((l) => ({ id: l.id, sources: runs[l.id].search.results.map((s) => ({ title: s.title, url: s.url, date: s.date, dateKind: s.dateKind, dateMonth: s.dateMonth, content: s.content })) })),
   });
-  for (const l of graded) runs[l.id].rel = data.ok ? { ok: true, items: data.lanes[l.id] ?? [] } : { ok: false, error: errorText(data) };
-  if (data.ok) ran.relInfo = { judge: judgeById(data.judge), latencyMs: data.latencyMs, documents: data.documents };
+  if (data.stopped) return;
+  for (const l of graded) runs[l.id].rel = data.ok ? { ok: true, items: data.lanes[l.id] ?? [], answer: data.answers?.[l.id] ?? null } : { ok: false, error: errorText(data) };
+  if (data.ok) ran.relInfo = { judge: judgeById(data.judge), latencyMs: data.latencyMs, documents: data.documents, services: graded.filter((l) => laneSources(runs[l.id]).length).length };
   render();
 }
 
@@ -272,10 +281,12 @@ function laneSources(r) {
 }
 
 async function post(url, body) {
+  const { signal } = stopper;
   try {
-    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal });
     return await res.json();
   } catch (err) {
+    if (signal.aborted) return { ok: false, stopped: true };
     return { ok: false, error: t('notice.serverError', { msg: err.message }) };
   }
 }
@@ -284,6 +295,14 @@ function errorText(data) {
   const wait = Number.isFinite(data.retryAfterSeconds) && data.retryAfterSeconds > 0
     ? ` ${t('notice.retryAfter', { n: Math.ceil(data.retryAfterSeconds) })}` : '';
   return `${data.error ?? t('status.failed')}${wait}`;
+}
+
+function renderButtons() {
+  const testing = speed?.status === 'running';
+  els.runBtn.disabled = els.speedBtn.disabled = running || !cfg;
+  els.runBtn.textContent = t(running && !testing ? 'btn.running' : 'btn.run');
+  els.speedBtn.textContent = t(testing ? 'btn.speedRunning' : 'btn.speed');
+  els.stopBtn.hidden = !running;
 }
 
 // Live seconds counter on every lane still working.
@@ -307,27 +326,24 @@ async function speedTest() {
   if (!chosen.length) return showNotice(t('notice.noLanes'));
 
   speed = { status: 'running', spec, byLane: Object.fromEntries(chosen.map((l) => [l.id, { status: 'running', latencies: [] }])) };
+  stopper = new AbortController();
   running = true;
-  els.runBtn.disabled = true;
-  els.speedBtn.disabled = true;
-  els.speedBtn.textContent = t('btn.speedRunning');
+  renderButtons();
   render();
 
   await Promise.all(chosen.map(async (l) => {
     const data = await post('/api/speedtest', { provider: l.id, ...spec, runs: SPEED_RUNS });
     speed.byLane[l.id] = {
-      status: data.ok ? 'done' : 'error', latencies: data.latencies ?? [],
+      status: data.ok ? 'done' : data.stopped ? 'stopped' : 'error', latencies: data.latencies ?? [],
       requestedRuns: data.requestedRuns ?? SPEED_RUNS, roundTripMs: data.roundTripMs, cost: data.cost,
-      error: data.ok ? null : errorText(data),
+      error: data.ok || data.stopped ? null : errorText(data),
     };
     render();
   }));
 
   speed.status = 'done';
   running = false;
-  els.runBtn.disabled = false;
-  els.speedBtn.disabled = false;
-  els.speedBtn.textContent = t('btn.speed');
+  renderButtons();
   render();
   els.speedSection.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
@@ -374,7 +390,13 @@ function render() {
 function columns() {
   return [
     { key: 'search', label: t('col.search'), sub: t('col.searchSub'), best: 'min', val: (l, r) => (r.search?.ok ? r.search.latencyMs : null), fmt: (v) => ms(v) },
-    { key: 'relevant', label: t('col.relevant'), sub: t('col.relevantSub'), best: 'max', val: (l, r) => relevanceScore(r), fmt: (v, l, r) => `${v.toFixed(1)}<small>/10 · ${t('rel.answers', { n: answering(r) })}${shortfall(r)}</small>` },
+    // The per-result score only orders services with the same answer level; it is too noisy to pick a winner by itself.
+    {
+      key: 'relevant', label: t('col.relevant'), sub: t('col.relevantSub'), best: 'max', tie: true,
+      val: (l, r) => r.rel?.answer ?? null, then: (r) => relevanceScore(r) ?? 0,
+      fmt: (v, l, r) => t(`answer.${v}`),
+      note: (r) => t('rel.detail', { n: answering(r), k: ran.count, score: relevanceScore(r).toFixed(1) }) + shortfall(r),
+    },
     {
       key: 'fresh', label: t('col.fresh'), sub: t('col.freshSub'), best: 'max',
       val: (l, r) => { const f = freshness(r); return f?.ranked ? f.time : null; },
@@ -393,7 +415,7 @@ function board(shown) {
   const bests = Object.fromEntries(cols.map((c) => {
     if (!c.best) return [c.key, null];
     const vs = shown.map((l) => vals[l.id][c.key]).filter((v) => v != null);
-    if (vs.length < 2 || vs.every((v) => v === vs[0])) return [c.key, null];
+    if (vs.length < 2 || vs.every((v) => v === vs[0]) || (c.best === 'max' && Math.max(...vs) === 0)) return [c.key, null];
     return [c.key, c.best === 'min' ? Math.min(...vs) : Math.max(...vs)];
   }));
 
@@ -406,7 +428,7 @@ function board(shown) {
       const vb = vals[b.id][sort.key];
       if (va == null) return vb == null ? 0 : 1;
       if (vb == null) return -1;
-      return (va - vb) * dir;
+      return (va - vb || (c.then ? c.then(runs[a.id]) - c.then(runs[b.id]) : 0)) * dir;
     });
   }
 
@@ -420,22 +442,26 @@ function board(shown) {
       const v = vals[l.id][c.key];
       let inner;
       const unranked = v == null && c.unranked ? c.unranked(l, r) : null;
-      if (v != null) inner = `<span class="v ${bests[c.key] === v ? 'best' : ''}">${c.fmt(v, l, r)}</span>`;
+      if (v != null) {
+        const best = bests[c.key] === v;
+        const tied = best && c.tie && shown.filter((x) => vals[x.id][c.key] === v).length > 1;
+        inner = `<span class="v ${best ? 'best' : ''}">${c.fmt(v, l, r)}${tied ? ` <span class="tag ranked" title="${esc(t('rel.tieTitle'))}">${t('rel.tie')}</span>` : ''}</span>${c.note ? `<small class="muted">${c.note(r)}</small>` : ''}`;
+      }
       else if (unranked) inner = `<span class="v">${unranked}</span>`;
       else if (r.status === 'off') inner = '';
-      else if (r.status === 'error') inner = '<span class="muted">—</span>';
+      else if (r.status === 'error' || r.status === 'stopped') inner = '<span class="muted">—</span>';
       else if (isPending(l, r, c.key)) inner = '<span class="skeleton small"></span>';
       else inner = '<span class="muted">—</span>';
       return `<div class="b-cell" role="cell" data-label="${esc(c.label)}">${inner}</div>`;
     }).join('');
-    const status = r.status === 'error' ? `<small class="err">${t('status.failed')}</small>` : r.status === 'off' ? `<small class="muted">${t('pick.notConfigured')}</small>` : '';
+    const status = r.status === 'error' ? `<small class="err">${t('status.failed')}</small>` : r.status === 'stopped' ? `<small class="muted">${t('status.stopped')}</small>` : r.status === 'off' ? `<small class="muted">${t('pick.notConfigured')}</small>` : '';
     return `<div class="b-row lane-${l.id}" role="row">
-      <div class="b-cell b-lane" role="rowheader"><span class="swatch" aria-hidden="true"></span><span><b>${esc(l.label)}</b>${status}</span></div>
+      <div class="b-cell b-lane" role="rowheader"><span class="swatch" aria-hidden="true"></span><span><b>${esc(l.label)}</b>${l.snippetsOnly ? `<small class="muted" title="${esc(t('lane.snippetsTitle'))}">${t('lane.snippets')}</small>` : ''}${status}</span></div>
       ${cells}
     </div>`;
   }).join('');
   const info = ran.relInfo;
-  const foot = info ? `<p class="b-foot muted">${t('rel.gradedBy', { judge: esc(info.judge ? (info.judge.label === info.judge.model ? info.judge.label : `${info.judge.label} (${info.judge.model})`) : ''), n: info.documents, s: sec(info.latencyMs) })}</p>` : '';
+  const foot = info ? `<p class="b-foot muted">${t('rel.gradedBy', { judge: esc(info.judge ? (info.judge.label === info.judge.model ? info.judge.label : `${info.judge.label} (${info.judge.model})`) : ''), n: info.documents, s: sec(info.latencyMs) })}</p>${info.services < FEW_SERVICES ? `<p class="b-foot err">${t('rel.few', { n: info.services })}</p>` : ''}` : '';
   return `<div class="b-table" role="table">${head}${body}</div>${foot}`;
 }
 
@@ -444,6 +470,9 @@ function isPending(l, r, key) {
   if (key === 'fresh') return !r.search || awaitingRelevance(r);
   return !['done', 'error', 'off'].includes(r.status) && !r.search;
 }
+
+// Outdated answers show up only next to newer ones, so a few services alone can all be wrong and look right.
+const FEW_SERVICES = 4;
 
 // Mean gain over the number of results asked for, so missing results and duplicates count as 0. Scaled to 0-10.
 // Gain per grade 0-3 is 0, 0, 1, 3: an on-topic result that doesn't help answer only fills the model's context.
@@ -523,13 +552,13 @@ function laneCard(l) {
   }
 
   const progress = r.status === 'searching' ? `<p class="progress"><span class="elapsed" data-lane="${l.id}">0.0 s</span> <span class="muted">${t('status.searching')}</span></p>` : '';
-  const error = r.status === 'error' ? `<p class="err small">${esc(r.error)}</p>` : '';
+  const error = r.status === 'error' ? `<p class="err small">${esc(r.error)}</p>` : r.status === 'stopped' ? `<p class="muted small">${t('status.stopped')}</p>` : '';
 
   const rel = r.rel;
   const relevance = rel?.ok ? `
     <div class="grades">
-      <span class="grade">${t('col.relevant')} <b>${relevanceScore(r).toFixed(1)}</b>/10</span>
-      <span class="muted small">${t('card.relevance', { n: answering(r), k: ran.count })}</span>
+      <span class="grade">${t('card.together')} <b>${rel.answer == null ? '—' : t(`answer.${rel.answer}`)}</b></span>
+      <span class="muted small">${t('card.relevance', { n: answering(r), k: ran.count, score: relevanceScore(r).toFixed(1) })}</span>
     </div>` : rel && !rel.ok ? `<p class="err small">${t('card.relevanceFailed')}: ${esc(rel.error)}</p>`
     : awaitingRelevance(r) ? `<p class="progress muted">${t('status.judging')}</p>` : '';
 
@@ -593,7 +622,7 @@ function renderSpeed() {
     } else if (s.status === 'running') {
       body = '<span class="sp-track"><span class="skeleton small"></span></span><span class="sp-nums muted">…</span>';
     } else {
-      body = `<span class="sp-nums"><small>${count}</small></span>`;
+      body = `<span class="sp-nums"><small>${count}${s.status === 'stopped' ? ` · ${t('status.stopped')}` : ''}</small></span>`;
     }
     const error = s.status === 'error' ? `<span class="sp-error err">${esc(s.error ?? t('status.failed'))}</span>` : '';
     return `<div class="sp-row lane-${l.id}${complete ? '' : ' incomplete'}"><span class="sp-name"><span class="swatch" aria-hidden="true"></span>${esc(l.label)}</span>${body}${error}</div>`;

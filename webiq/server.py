@@ -27,7 +27,7 @@ from fastapi import Request
 
 from demokit import (
     Reply, Upstream, UpstreamError, auth_headers, create_app, dig, is_azure_host, key_missing, load_env, num, origin,
-    parse_url, read_json, reply as json_reply, safe_host, serve, upstream_message, with_hint,
+    parse_url, read_json, reply as json_reply, safe_host, serve, upstream_message, while_connected, with_hint,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -154,7 +154,7 @@ class DecisionJudge:
     """Decision models can grade relevance instead of the LLM judge, with the same settings as decision/.env.
     They answer typed questions with probabilities: here, one 0-3 score question per result.
       systemone : { model, state, questions: { name: { type: score, instructions, criteria: [level, …] } } }
-                  Microsoft-Decision-1 (Foundry) and TypeSafe Jev
+                  Microsoft-Decision-1.1 (Foundry) and TypeSafe Jev
       decisions : { model, input, questions: [ { type: score, name, instructions, levels: [{ label, description }] } ] }
                   OpenAI / Azure OpenAI Decisions API
     """
@@ -193,12 +193,13 @@ def decision_judge(id, label, protocol, prefix, model, base_url="") -> DecisionJ
 
 
 DECISION_JUDGES = [
-    decision_judge("microsoft", "Microsoft-Decision-1", "systemone", "MS_DECISION", "Microsoft-Decision-1"),
+    decision_judge("microsoft", "Microsoft-Decision-1.1", "systemone", "MS_DECISION", "Microsoft-Decision-1.1"),
     decision_judge("openai", "GPT Decisions API", "decisions", "GPT_DECISION", "gpt-6-luna"),
     decision_judge("jev", "Jev", "systemone", "JEV", "jev-latest", "https://api.typesafe.ai"),
 ]
 DEFAULT_JUDGE = env("RELEVANCE_JUDGE", "llm").lower()  # llm, or a decision judge id; the page can switch per run
 DECISION_BATCH = 20  # score questions per request; the account gate serializes batches
+DECISION_TOKENS = 32_000  # estimated input per request: Microsoft-Decision-1.1 takes 32k plus its questions, Jev about 40k in all
 
 PORT = int(env.number("PORT", 3003)) or 3003
 TIMEOUT = env.number("REQUEST_TIMEOUT_SECONDS", 90) or 90
@@ -555,21 +556,47 @@ RELEVANCE_INSTRUCTIONS = "\n".join([
     "0 = off topic, empty, or spam.",
     "Superseded means replaced, not merely older. When the question asks for the latest, current, or recent information, a document is superseded (1) only if what it presents as current has since been replaced, as the other documents or the dates show: it calls version 26 the latest when another document shows a newer version released, or it reports a figure or result that a newer document updates.",
     "Tell a narrow question from a broad one. A narrow question asks for the single latest item (the latest version, the most recent result, today's figure); only documents with that item answer it. A broad question asks about recent updates or developments in general; a document about anything still current answers it, even if other documents are newer. For example, coverage of the current major release still answers \"what are the latest updates\" after a point release, but not \"what is the latest version number\".",
-    "Questions about today, yesterday, or this week mean that period where the question is set, in its own time zone (US markets: New York time, where a trading day runs 9:30 a.m. to 4 p.m.). Before that period has any activity at the time given (a market question asked before the open, or on a weekend or holiday), today means the most recent session: a document about that last completed session answers it, and so does one about moves so far today (pre-market futures); the asker may be in a time zone where that session already falls on today. Otherwise a document about an earlier day or week does not answer such a question (1), however close in time; one about the right period that gives figures or reasons does. Tell which day a document covers from what it reports (the weekday, date, and events it names), not from its date label alone: services' dates are often stale or wrong, and live pages keep an old URL or date while their text is new. Use the date and time given here, not your own sense of the date.",
+    "Questions about today, yesterday, or this week mean that period where the question is set, in its own time zone (US markets: New York time, where a trading day runs 9:30 a.m. to 4 p.m.). Before that period has any activity at the time given (a market question asked before the open, or on a weekend or holiday), today means the most recent session: a document about that last completed session answers it, and so does one about moves so far today (pre-market futures); the asker may be in a time zone where that session already falls on today. Otherwise a document about an earlier day or week does not answer such a question (1), however close in time; one about the right period that gives figures or reasons does. The past week, or the last seven days, means the seven days up to the time given, not the last calendar week: a document about a period that only partly overlaps it (a roundup of a week that ended a few days ago) is 2 when it reports something from inside those seven days. Tell which day a document covers from what it reports (the weekday, date, and events it names), not from its date label alone: services' dates are often stale or wrong, and live pages keep an old URL or date while their text is new. Use the date and time given here, not your own sense of the date.",
     "Do not grade down a document for its age alone; recency is measured separately. Do not rely on your own knowledge of what is current; it may be out of date.",
     "Grade each document on its own; any number of them may earn the same grade. Grade every document exactly once, by its number.",
+])
+
+# Whole-set grades are the headline: a score averaged over results rewards three copies of one answer and marks down
+# three documents that each supply a different part of it.
+SET_LEVELS = [
+    ("0", "Not at all: nothing in the set answers the question, or what it says has been superseded."),
+    ("1", "Partly: only a smaller part of what was asked, or the main thing only implied or in general terms."),
+    ("2", "Mostly: the main thing asked is there with specifics, but something else the question asks for is missing."),
+    ("3", "Completely: everything the question asks for is there, current and specific, whether in one document or spread over several."),
+]
+SET_RULES = (
+    "A set is everything one search returned. Grade how completely a model could answer the question if it read only that set, all its documents together. "
+    "Documents that each give a different part add up. Repeats do not: several documents giving the same fact count once. "
+    "Superseded and off-topic documents neither add nor take away. "
+    "When a broad question asks for several things (the most important releases, the latest developments), complete means several different concrete ones; a single one is partly."
+)
+SET_INSTRUCTIONS = "\n".join([
+    "After the documents, grade each set listed at the end, exactly once, by its letter. " + SET_RULES, "Set grades:",
+    *(f"{label} = {text}" for label, text in reversed(SET_LEVELS)),
 ])
 
 RELEVANCE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
-    "required": ["grades"],
+    "required": ["grades", "sets"],
     "properties": {
         "grades": {
             "type": "array",
             "items": {
                 "type": "object", "additionalProperties": False, "required": ["n", "grade"],
                 "properties": {"n": {"type": "integer", "minimum": 1}, "grade": {"type": "integer", "minimum": 0, "maximum": 3}},
+            },
+        },
+        "sets": {
+            "type": "array",
+            "items": {
+                "type": "object", "additionalProperties": False, "required": ["set", "grade"],
+                "properties": {"set": {"type": "string"}, "grade": {"type": "integer", "minimum": 0, "maximum": 3}},
             },
         },
     },
@@ -583,6 +610,11 @@ class Doc:
     date: str
     text: str
     n: int = 0
+
+    def listing(self, limit: int | None = None) -> str:
+        """The document as the judge reads it, with the excerpt cut to limit characters when one is given."""
+        text = self.text if limit is None else clip(self.text, limit) if limit else ""
+        return "\n".join([f"[{self.n}] {self.title}", self.url, *([self.date] if self.date else []), text or "(no excerpt)"])
 
 
 def pool_documents(raw_lanes: list) -> tuple[list[Doc], list[dict]]:
@@ -628,34 +660,37 @@ def date_label(s: dict) -> str:
     return f"{s.get('dateKind') or 'date'}: {date}"
 
 
-def validate_grades(entries, docs: list[Doc]) -> dict:
+def validate_grades(entries, expected: dict, key: str = "n") -> dict:
+    """Every expected item graded exactly once with an integer 0-3, or an error. expected maps each key to its name in messages."""
     if not isinstance(entries, list):
         return {"ok": False, "error": "The judge did not return relevance grades"}
-    expected = {d.n for d in docs}
-    grades: dict[int, int] = {}
+    grades: dict = {}
     for entry in entries:
-        n = entry.get("n") if isinstance(entry, dict) else None
-        if not is_int(n) or int(n) not in expected:
-            return {"ok": False, "error": "The judge returned an unknown document number"}
-        n = int(n)
-        if n in grades:
-            return {"ok": False, "error": f"The judge graded document [{n}] more than once"}
+        item = entry.get(key) if isinstance(entry, dict) else None
+        if isinstance(item, bool) or not isinstance(item, (int, float, str)) or item not in expected:
+            return {"ok": False, "error": "The judge graded something it was not given"}
+        if item in grades:
+            return {"ok": False, "error": f"The judge graded {expected[item]} more than once"}
         grade = entry.get("grade")
         if not is_int(grade) or not 0 <= grade <= 3:
-            return {"ok": False, "error": f"The judge returned an invalid or refused grade for document [{n}]; expected an integer from 0 to 3"}
-        grades[n] = int(grade)
+            return {"ok": False, "error": f"The judge returned an invalid or refused grade for {expected[item]}; expected an integer from 0 to 3"}
+        grades[item] = int(grade)
     if len(grades) != len(expected):
-        missing = len(expected) - len(grades)
-        return {"ok": False, "error": f"The judge left {missing} of {len(expected)} documents ungraded; relevance scores are unavailable"}
+        return {"ok": False, "error": f"The judge left {len(expected) - len(grades)} of {len(expected)} items ungraded; relevance scores are unavailable"}
     return {"ok": True, "grades": grades}
 
 
-async def grade_with_llm(text: str, docs: list[Doc]) -> dict:
-    """The LLM judge grades every document in one call, as JSON."""
+def list_sets(sets: dict[str, list[Doc]]) -> str:
+    return "\n".join(f"Set {letter}: {', '.join(f'[{d.n}]' for d in docs)}" for letter, docs in sets.items())
+
+
+async def grade_with_llm(header: str, docs: list[Doc], sets: dict[str, list[Doc]]) -> dict:
+    """The LLM judge grades every document, then every set, in one call, as JSON."""
+    listed = "\n\n".join(d.listing() for d in docs)
     request = {
         "model": JUDGE_MODEL,
-        "instructions": RELEVANCE_INSTRUCTIONS,
-        "input": text,
+        "instructions": f"{RELEVANCE_INSTRUCTIONS}\n{SET_INSTRUCTIONS}",
+        "input": f"{header}\n\nDocuments:\n\n{listed}\n\nSets:\n\n{list_sets(sets)}",
         "text": {"format": {"type": "json_schema", "name": "relevance_grades", "strict": True, "schema": RELEVANCE_SCHEMA}},
     }
     if JUDGE_EFFORT:
@@ -672,15 +707,18 @@ async def grade_with_llm(text: str, docs: list[Doc]) -> dict:
         out = json.loads(output_text(data))
     except ValueError:
         out = None
-    validated = validate_grades(dig(out, "grades"), docs)
-    if not validated["ok"]:
-        return validated
+    graded = validate_grades(dig(out, "grades"), {d.n: f"document [{d.n}]" for d in docs})
+    if not graded["ok"]:
+        return graded
+    together = validate_grades(dig(out, "sets"), {letter: f"set {letter}" for letter in sets}, "set")
+    if not together["ok"]:
+        return together
     usage = {"input": num(dig(data, "usage", "input_tokens")), "output": num(dig(data, "usage", "output_tokens"))}
-    return {**validated, "requests": 1, "usage": usage}
+    return {"ok": True, "requests": 1, "grades": graded["grades"], "sets": together["grades"], "usage": usage}
 
 
-# A decision model gets the same rules and documents as its input, and one score question per document (levels 0-3).
-# The grade is the most probable level. Each batch uses the shared account gate.
+# A decision model gets the same rules and documents as its input, and one score question per document (levels 0-3),
+# then one per set. The grade is the most probable level. Each request uses the shared account gate.
 # Decision models take their task from the question and level text and treat the input as data, so the rules that
 # matter most (judge content, not age) are stated here too; with them only in the input, older pages were marked down.
 DECISION_LEVELS = [
@@ -696,42 +734,115 @@ def decision_instructions(n: int) -> str:
         f"Grade document [{n}] for how well its text helps answer the question. Judge what it says, not when it was written: a date or age never lowers the grade by itself, and recency is measured separately. "
         "Grade down for age only when the question asks for a single latest item (the latest version, the most recent result, today's figure) and another document shows a newer one. "
         "For a broad question (latest developments, what is new), a document about something still current answers it even if other documents are newer. "
-        "A question about today, yesterday, or this week is answered only by documents about that period, placed with the time given at the top of the input; a document about an earlier day is 1. Before a market opens, or when it is closed for the day, today means the most recent completed session (or moves so far today, such as futures). Tell the day from what the text reports (weekday, date, events), not from its date label, which is often stale. The full grading rules are at the top of the input."
+        "A question about today, yesterday, or this week is answered only by documents about that period, placed with the time given at the top of the input; a document about an earlier day is 1. The past week means the seven days up to that time; a document about a period that only partly overlaps it is 2 when it reports something from inside those days. Before a market opens, or when it is closed for the day, today means the most recent completed session (or moves so far today, such as futures). Tell the day from what the text reports (weekday, date, events), not from its date label, which is often stale. The full grading rules are at the top of the input."
     )
 
 
-async def grade_with_decision(d: DecisionJudge, text: str, docs: list[Doc]) -> dict:
-    state = f"{RELEVANCE_INSTRUCTIONS}\n\n{text}"
-    batches = [docs[i:i + DECISION_BATCH] for i in range(0, len(docs), DECISION_BATCH)]
-    results = await asyncio.gather(*(decide(d, state, batch) for batch in batches))
+def set_question(docs: list[Doc]) -> str:
+    return f"Read documents {', '.join(f'[{d.n}]' for d in docs)} as one set and ignore the others. How completely does the set answer the question? {SET_RULES}"
+
+
+def estimate_tokens(s: str) -> int:
+    """A slightly high guess: 3 ASCII characters to a token, and 1.2 tokens for each other character (Chinese, Japanese)."""
+    ascii_chars = sum(c.isascii() for c in s)
+    return int(ascii_chars / 3 + (len(s) - ascii_chars) * 1.2) + 1
+
+
+QUESTION_TOKENS = estimate_tokens(decision_instructions(99) + "".join(f"{a}: {b}" for a, b in DECISION_LEVELS))
+
+
+def document_batches(header: str, docs: list[Doc]) -> list[tuple[list[Doc], str]]:
+    """The documents to grade in each request, with its input: those documents whole, and as much of every other one as
+    fits, so a batch of outdated documents is still read next to the newer ones."""
+    room = DECISION_TOKENS - estimate_tokens(header)
+
+    def size(limit):
+        return sum(estimate_tokens(d.listing(limit)) for d in docs)
+
+    floor = next((size(limit) for limit in (200, 60) if size(limit) <= room * 0.4), size(0))
+    batches: list[list[Doc]] = [[]]
+    used = 0
+    for d in docs:
+        need = estimate_tokens(d.listing()) + QUESTION_TOKENS
+        if batches[-1] and (len(batches[-1]) == DECISION_BATCH or floor + used + need > room):
+            batches.append([])
+            used = 0
+        batches[-1].append(d)
+        used += need
+    out = []
+    for batch in batches:
+        for limit in (None, 1000, 500, 200, 60, 0):
+            listed = "\n\n".join(d.listing(None if d in batch else limit) for d in docs)
+            if estimate_tokens(listed) + len(batch) * QUESTION_TOKENS <= room:
+                break
+        out.append((batch, f"{header}\n\nDocuments:\n\n{listed}"))
+    return out
+
+
+def set_batches(header: str, sets: dict[str, list[Doc]]) -> list[tuple[dict[str, list[Doc]], str]]:
+    """The sets to grade in each request, with its input: only the documents of those sets."""
+    room = DECISION_TOKENS - estimate_tokens(header)
+    whole = lambda docs: sum(estimate_tokens(d.listing()) for d in docs) + QUESTION_TOKENS  # noqa: E731
+    batches: list[dict[str, list[Doc]]] = [{}]
+    used = 0
+    for letter, docs in sets.items():
+        if batches[-1] and used + whole(docs) > room:
+            batches.append({})
+            used = 0
+        batches[-1][letter] = docs
+        used += whole(docs)
+    out = []
+    for batch in batches:
+        docs = list({d.n: d for group in batch.values() for d in group}.values())
+        for limit in (None, 2000, 1000, 500, 200):
+            listed = "\n\n".join(d.listing(limit) for d in docs)
+            if estimate_tokens(listed) + len(batch) * QUESTION_TOKENS <= room:
+                break
+        out.append((batch, f"{header}\n\nDocuments:\n\n{listed}"))
+    return out
+
+
+async def grade_with_decision(d: DecisionJudge, header: str, docs: list[Doc], sets: dict[str, list[Doc]]) -> dict:
+    """Documents first; then each set, from its useful documents only, since the rest can't add to its answer."""
+    batches = document_batches(f"{RELEVANCE_INSTRUCTIONS}\n\n{header}", docs)
+    results = await asyncio.gather(*(
+        decide(d, state, {f"doc{x.n}": (f"document [{x.n}]", decision_instructions(x.n), DECISION_LEVELS) for x in batch}) for batch, state in batches))
     failed = next((x for x in results if not x["ok"]), None)
     if failed:
         return failed
-    grades = {n: g for x in results for n, g in x["grades"].items()}
-    usage = {
-        "input": sum(dig(x, "usage", "input") or 0 for x in results),
-        "output": sum(dig(x, "usage", "output") or 0 for x in results),
-    }
-    return {"ok": True, "requests": len(batches), "grades": grades, "usage": usage}
+    grades = {int(name[3:]): g for x in results for name, g in x["grades"].items()}
+
+    useful = {letter: kept for letter, group in sets.items() if (kept := [x for x in group if grades[x.n] >= 2])}
+    together = await asyncio.gather(*(
+        decide(d, state, {f"set{letter}": (f"set {letter}", set_question(group), SET_LEVELS) for letter, group in batch.items()})
+        for batch, state in (set_batches(f"{header}\n\n{SET_RULES}", useful) if useful else [])))
+    failed = next((x for x in together if not x["ok"]), None)
+    if failed:
+        return failed
+    answers = {letter: 0 for letter in sets} | {name[3:]: g for x in together for name, g in x["grades"].items()}
+    replies = [*results, *together]
+    usage = {k: sum(dig(x, "usage", k) or 0 for x in replies) for k in ("input", "output")}
+    return {"ok": True, "requests": len(replies), "grades": grades, "sets": answers, "usage": usage}
 
 
-async def decide(d: DecisionJudge, state: str, batch: list[Doc]) -> dict:
+async def decide(d: DecisionJudge, state: str, questions: dict[str, tuple[str, str, list]]) -> dict:
+    """One request of 0-3 score questions. questions maps each name to (what it is called in errors, instructions, levels)."""
     if d.protocol == "decisions":
-        levels = [{"label": label, "description": description} for label, description in DECISION_LEVELS]
         request = {
             "model": d.model,
             "input": state,
-            "questions": [{"type": "score", "name": f"doc{doc.n}", "instructions": decision_instructions(doc.n), "levels": levels} for doc in batch],
+            "questions": [{"type": "score", "name": name, "instructions": text, "levels": [{"label": label, "description": description} for label, description in levels]}
+                          for name, (_, text, levels) in questions.items()],
         }
     else:
-        criteria = [f"{label}: {description}" for label, description in DECISION_LEVELS]
         request = {
             "model": d.model,
             "state": state,
-            "questions": {f"doc{doc.n}": {"type": "score", "instructions": decision_instructions(doc.n), "criteria": criteria} for doc in batch},
+            "questions": {name: {"type": "score", "instructions": text, "criteria": [f"{label}: {description}" for label, description in levels]}
+                          for name, (_, text, levels) in questions.items()},
         }
     if DEBUG:
-        print(f"[relevance:{d.id}] → POST {redact_url(d.endpoint)} ({len(batch)} questions)")
+        print(f"[relevance:{d.id}] → POST {redact_url(d.endpoint)} ({len(questions)} questions)")
     try:
         r = await send_for_account(d.endpoint, d.api_key, "POST", d.headers(), request)
     except UpstreamError as exc:
@@ -750,9 +861,8 @@ async def decide(d: DecisionJudge, state: str, batch: list[Doc]) -> dict:
         names = list(answers) if isinstance(answers, dict) else None
     if names is None:
         return {"ok": False, "error": "The judge did not return relevance answers"}
-    expected = {f"doc{doc.n}": doc.n for doc in batch}
-    entries = [{"n": expected.get(name) if isinstance(name, str) else None, "grade": decision_grade(d.protocol, answers, name)} for name in names]
-    validated = validate_grades(entries, batch)
+    entries = [{"n": name, "grade": decision_grade(d.protocol, answers, name)} for name in names]
+    validated = validate_grades(entries, {name: called for name, (called, _, _) in questions.items()})
     if not validated["ok"]:
         return validated
     usage = dig(data, "usage")
@@ -825,6 +935,7 @@ async def get_config():
             "id": p.id, "label": p.label, "vendor": p.vendor, "envPrefix": p.env_prefix, "host": safe_host(p.base_url),
             "pricePer1k": p.price_per_1k, "signup": p.signup, "ready": not p.problems(), "problems": p.problems(),
             "mode": p.mode or modes.get(p.id),
+            "snippetsOnly": p.service == "serpapi",  # Google's one- or two-line snippets, not page text
         }
         for p in PROVIDERS
     ]
@@ -855,7 +966,7 @@ async def search(request: Request):
 
     q = query_of(body)
     try:
-        call, r = await run_search(p, q)
+        call, r = await while_connected(request, run_search(p, q))
     except UpstreamError as exc:
         return reply({"ok": False, "provider": p.id, "error": f"Could not reach {safe_host(p.base_url)}: {exc}"})
     data = r.data
@@ -915,7 +1026,7 @@ async def speedtest(request: Request):
     # Exclude the warm-up; later calls may still reconnect if the service closes a socket.
     for i in range(n + 1):
         try:
-            _, r = await run_search(p, q)
+            _, r = await while_connected(request, run_search(p, q))
         except UpstreamError as exc:
             return reply({"ok": False, **progress(), "error": f"Could not reach {safe_host(p.base_url)}: {exc}"})
         if not r.ok:
@@ -949,25 +1060,33 @@ async def relevance(request: Request):
 
     docs, lanes = pool_documents(body["lanes"])
     if not docs:
-        return reply({"ok": True, "judge": judge["id"], "latencyMs": 0, "documents": 0,
+        return reply({"ok": True, "judge": judge["id"], "latencyMs": 0, "documents": 0, "answers": {lane["id"]: 0 for lane in lanes},
                       "lanes": {lane["id"]: [{"grade": 0, "dup": True} for _ in lane["items"]] for lane in lanes}})
 
     random.shuffle(docs)  # so a document's position doesn't reveal which service returned it
     for i, doc in enumerate(docs):
         doc.n = i + 1
-    listed = "\n\n".join("\n".join([f"[{d.n}] {d.title}", d.url, *([d.date] if d.date else []), d.text or "(no excerpt)"]) for d in docs)
-    text = f"Now: {now_for_judge()}\n\nQuestion: {question}\n\nDocuments:\n\n{listed}"
+    # Sets get shuffled letters for the same reason. A service that returned nothing has no set and answers nothing.
+    filled = [(lane["id"], [item["doc"] for item in lane["items"] if "doc" in item]) for lane in lanes]
+    filled = [(lane_id, group) for lane_id, group in filled if group]
+    random.shuffle(filled)
+    letter_of = {lane_id: chr(ord("A") + i) for i, (lane_id, _) in enumerate(filled)}
+    sets = {letter_of[lane_id]: sorted(group, key=lambda d: d.n) for lane_id, group in filled}
+    header = f"Now: {now_for_judge()}\n\nQuestion: {question}"
 
     started = time.perf_counter()
     if judge["kind"] == "llm":
-        r = await grade_with_llm(text, docs)
+        r = await while_connected(request, grade_with_llm(header, docs, sets))
     else:
-        r = await grade_with_decision(next(d for d in DECISION_JUDGES if d.id == judge["id"]), text, docs)
+        judge_model = next(d for d in DECISION_JUDGES if d.id == judge["id"])
+        r = await while_connected(request, grade_with_decision(judge_model, header, docs, sets))
     latency = int((time.perf_counter() - started) * 1000 + 0.5)
     if not r["ok"]:
         return reply({"ok": False, "judge": judge["id"], "status": r.get("status"), "error": r["error"],
                       **({"retryAfterSeconds": r["retryAfterSeconds"]} if "retryAfterSeconds" in r else {})})
     grades = r["grades"]
+    # A set with no useful document can't answer the question, whatever the judge said about it as a whole.
+    answers = {lane["id"]: r["sets"][letter_of[lane["id"]]] if any("doc" in x and grades[x["doc"].n] >= 2 for x in lane["items"]) else 0 for lane in lanes}
 
     batches = f" in {r['requests']} requests" if r["requests"] > 1 else ""
     print(f"[relevance:{judge['id']}] {latency}ms {len(docs)} documents{batches}")
@@ -977,6 +1096,7 @@ async def relevance(request: Request):
         "latencyMs": latency,
         "documents": len(docs),
         "usage": r.get("usage"),
+        "answers": answers,
         "lanes": {
             lane["id"]: [{"grade": 0, "dup": True} if "dup" in item else {"grade": grades.get(item["doc"].n)} for item in lane["items"]]
             for lane in lanes
@@ -986,6 +1106,8 @@ async def relevance(request: Request):
 
 def upstream_error(key_var: str, url_var: str, status: int, data, text: str, model: str = "", model_var: str = "") -> str:
     msg = upstream_message(status, redact(data), redact(text))
+    if model and 400 <= status < 500 and re.search(r"max_tokens_exceeded|context[ -](length|limit|window)|token context|too (long|many tokens)", msg, re.I):
+        return f"The results are too long for {model} to grade. Lower Results or Content per result, or pick another judge."
     if status in (401, 403):
         hint = f" Check {key_var} in .env."
     elif status == 404:
