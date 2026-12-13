@@ -20,6 +20,7 @@ els.lang.value = lang;
 els.lang.addEventListener('change', () => {
   setLang(els.lang.value);
   render();
+  for (const frame of frames.values()) sendLang(frame);
   if (!els.notice.hidden && els.notice.dataset.key) showNotice(t(els.notice.dataset.key), els.notice.dataset.key);
 });
 
@@ -50,7 +51,7 @@ async function refresh() {
   }
   if (!demos.some((d) => d.id === selected)) selected = demos[0]?.id;
   render();
-  const busy = demos.some((d) => d.phase === 'installing' || (d.phase === 'starting' && !d.running)) || pending.size;
+  const busy = demos.some((d) => d.phase === 'installing' || d.phase === 'stopping' || (d.phase === 'starting' && !d.running)) || pending.size;
   timer = setTimeout(refresh, busy ? 1000 : 3000);
 }
 
@@ -81,24 +82,34 @@ function syncFrames() {
       frames.delete(d.id);
       continue;
     }
-    const src = `${d.url}/?lang=${lang}`;
     if (!frame) {
       frame = document.createElement('iframe');
       frame.className = 'frame';
       frame.allow = 'microphone; autoplay; clipboard-write';
+      frame.addEventListener('load', () => sendLang(frame)); // the language may have changed while it loaded
       els.stage.append(frame);
       frames.set(d.id, frame);
     }
-    if (frame.dataset.src !== src) frame.src = frame.dataset.src = src;
+    // Only a new address loads the page again; a reload would end a live call and drop results.
+    if (frame.dataset.url !== d.url) { frame.dataset.url = d.url; loadFrame(frame); }
     frame.title = name(d);
     frame.hidden = d.id !== selected;
   }
 }
 
+function loadFrame(frame) {
+  frame.src = `${frame.dataset.url}/?lang=${lang}`;
+}
+
+// Demos switch language in place; see demokit's shared/embed.js.
+function sendLang(frame) {
+  frame.contentWindow?.postMessage({ type: 'demobox.lang', lang }, frame.dataset.url);
+}
+
 // The demo is another origin, so reload by reassigning src rather than through contentWindow.
 function reloadFrame(id) {
   const frame = frames.get(id);
-  if (frame) frame.src = frame.dataset.src;
+  if (frame) loadFrame(frame);
 }
 
 function navItem(d) {
@@ -140,7 +151,7 @@ function emptyCard(d) {
   const log = d.log?.length
     ? `<details class="log" data-id="${esc(d.id)}" ${logOpen.has(d.id) ? 'open' : ''}><summary>${t('log.title')}</summary><pre>${esc(d.log.join('\n'))}</pre></details>`
     : '';
-  const hint = d.foreign ? t('empty.foreign', { port: d.port }) : st.key === 'busy' ? t('empty.starting') : t('empty.stopped');
+  const hint = d.foreign ? t('empty.foreign', { port: d.port }) : d.phase === 'stopping' ? t('empty.stopping') : st.key === 'busy' ? t('empty.starting') : t('empty.stopped');
   return `
     <div class="empty-card">
       <p class="eyebrow">${(tr(d).tags || d.tags || []).map(esc).join(' · ')}</p>
@@ -158,6 +169,7 @@ function emptyCard(d) {
 function control(d, large = false) {
   const busy = pending.has(d.id) || d.phase === 'installing' || (d.phase === 'starting' && !d.running);
   const cls = large ? 'btn primary' : 'btn';
+  if (d.phase === 'stopping') return `<button class="${cls}" disabled>${t('btn.stopping')}</button>`;
   if (d.managed) return `<button class="btn" data-action="stop" data-id="${esc(d.id)}" ${busy ? 'disabled' : ''}>${t('btn.stop')}</button>`;
   if (d.running) return '';
   return `<button class="${cls}" data-action="start" data-id="${esc(d.id)}" ${busy ? 'disabled' : ''}>${busy ? t('btn.starting') : t('btn.start')}</button>`;
@@ -175,7 +187,9 @@ function problems(d) {
 function status(d) {
   if (pending.has(d.id)) return { key: 'busy', text: t('status.working') };
   if (d.phase === 'installing') return { key: 'busy', text: t('status.installing') };
+  if (d.phase === 'stopping') return { key: 'busy', text: t('status.stopping') };
   if (d.foreign) return { key: 'error', text: t('status.foreign', { port: d.port }) };
+  if (d.stale) return { key: 'busy', text: t('status.stale') };
   if (d.running) return d.ready ? { key: 'ready', text: t('status.running') } : { key: 'setup', text: t('status.setup') };
   if (d.phase === 'starting') return { key: 'busy', text: t('status.starting') };
   if (d.phase === 'exited' && d.exitCode) return { key: 'error', text: t('status.exited', { code: d.exitCode }) };
@@ -196,7 +210,7 @@ async function act(id, action) {
   setTimeout(refresh, 600);
 }
 
-const isLive = (d) => d.running && !d.foreign;
+const isLive = (d) => d.running && !d.foreign && d.phase !== 'stopping';
 const tr = (d) => (lang !== 'en' && d.i18n?.[lang]) || {}; // optional translations from demos.json
 const name = (d) => tr(d).name || d.name;
 

@@ -1,13 +1,16 @@
-"""Local HTTP/WebSocket access controls and loopback binding, without provider calls."""
+"""Local HTTP/WebSocket access controls, shared page files, Stop, and loopback binding, without provider calls."""
 
+import asyncio
 import ipaddress
+import re
+from pathlib import Path
 
 import pytest
 from fastapi import Request, WebSocket
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from demokit import create_app, read_json, reply
+from demokit import create_app, read_json, reply, while_connected
 from demokit.web import _bind
 
 
@@ -138,3 +141,89 @@ def test_bind_stays_on_loopback(host):
 def test_wildcard_and_lan_binds_are_refused(host):
     with pytest.raises(ValueError, match="must bind"):
         _bind(host, 0)
+
+
+def test_fonts_and_shared_scripts_are_served_locally(client):
+    css = client.get("/shared/fonts.css")
+    assert css.status_code == 200
+    files = re.findall(r"url\(([^)]+)\)", css.text)
+    assert files and all(client.get(f"/shared/{f}").content[:4] == b"wOF2" for f in files)
+    assert client.get("/shared/embed.js").status_code == 200
+
+
+def test_no_page_waits_on_another_host():
+    for page in Path(__file__).parents[1].glob("*/public/index.html"):
+        html = page.read_text(encoding="utf-8")
+        assert "/shared/fonts.css" in html, page
+        assert not re.search(r"<(?:link|script)[^>]+(?:href|src)=.https?://", html), page
+
+
+def drive(sent_before_leaving):
+    """A route that makes ten billable calls, requested by a page that leaves during call number sent_before_leaving."""
+    app = create_app()
+    started, finished, status = [], [], []
+    leave = asyncio.Event()
+
+    async def billable(i):
+        started.append(i)
+        if i == sent_before_leaving:
+            leave.set()
+            await asyncio.sleep(5)
+        await asyncio.sleep(0)
+        finished.append(i)
+        return i
+
+    @app.post("/api/run")
+    async def run(request: Request):
+        await read_json(request)
+        return reply({"calls": [await while_connected(request, billable(i)) for i in range(10)]})
+
+    body = [{"type": "http.request", "body": b"{}", "more_body": False}]
+
+    async def receive():
+        if body:
+            return body.pop()
+        await leave.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            status.append(message["status"])
+
+    scope = {"type": "http", "http_version": "1.1", "method": "POST", "scheme": "http", "path": "/api/run", "raw_path": b"/api/run",
+             "query_string": b"", "headers": [(b"host", b"localhost:3000"), (b"content-type", b"application/json")],
+             "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 3000)}
+    return app(scope, receive, send), started, finished, status
+
+
+def test_leaving_the_page_cancels_the_call_in_flight_and_sends_no_more():
+    async def check():
+        request, started, finished, status = drive(sent_before_leaving=2)
+        await asyncio.wait_for(request, 2)
+        assert started == [0, 1, 2] and finished == [0, 1]
+        assert status == [499]
+
+    asyncio.run(check())
+
+
+def test_a_connected_page_gets_every_result():
+    async def check():
+        request, started, finished, status = drive(sent_before_leaving=None)
+        await asyncio.wait_for(request, 2)
+        assert finished == list(range(10)) and status == [200]
+
+    asyncio.run(check())
+
+
+def test_while_connected_passes_errors_through(client):
+    async def fail():
+        raise ValueError("upstream broke")
+
+    @client.app.post("/api/fail")
+    async def route(request: Request):
+        try:
+            await while_connected(request, fail())
+        except ValueError as exc:
+            return reply({"error": str(exc)})
+
+    assert client.post("/api/fail").json() == {"error": "upstream broke"}
