@@ -11,8 +11,8 @@ Fill in a key, run `./start.sh`, open the page.
 | Demo | What it shows | Port |
 |---|---|---|
 | [GPT-Live](gpt-live/) | Full-duplex voice on Azure OpenAI: talk over the model while it speaks, and watch it delegate reasoning and tool calls to a backend model on a live three-lane timeline | 3000 |
-| [Decision models](decision/) | The same input and typed questions (yes/no, choice, score) sent to Microsoft-Decision-1, the GPT Decisions API, and Jev; answers, probabilities, agreement, and latency side by side | 3001 |
-| [Image models](images/) | One prompt to GPT-Image-2.5 Flare and Sunburst, MAI-Image-2.6 and Flash; time to image, an instruction-following checklist (by hand or a blind judge model), quality, and cost | 3002 |
+| [Decision models](decision/) | The same input and typed questions (yes/no, choice, score) sent to Microsoft-Decision-1.1, the GPT Decisions API, and Jev; answers, probabilities, agreement, and latency side by side | 3001 |
+| [Image models](images/) | One prompt to GPT-Image-2.5 Flare and Sunburst, MAI-Image-2.7 and 2.6 and their Flash versions; time to image, an instruction-following checklist (by hand or a blind judge model), quality, and cost | 3002 |
 | [Web IQ](webiq/) | One query to Microsoft Web IQ and six other search APIs (Google via SerpApi, Tavily, Exa, Brave, Perplexity, Parallel); latency, blind-judged relevance, freshness, content returned, and cost | 3003 |
 
 Each demo's README has its setup, a "What to show" script, settings, and troubleshooting.
@@ -39,7 +39,7 @@ uv run hub/server.py       # the hub without the launcher's checks
 cd webiq && uv run server.py   # any demo on its own
 ```
 
-The hub shows each demo as **Running**, **Running · needs setup** (started, but keys are missing), or **Stopped**. A demo with only some providers configured still runs; the rest show as *not configured*. The pages work in English and Chinese.
+The hub shows each demo as **Running**, **Running · needs setup** (started, but keys are missing), or **Stopped**. Stopping takes up to a few seconds while open connections close. A demo with only some providers configured still runs; the rest show as *not configured*. The pages work in English and Chinese.
 
 ## Configuration
 
@@ -49,7 +49,9 @@ Keys stay on the server. The browser only talks to `localhost`; each demo's serv
 
 The hub and demos bind only to loopback. They reject non-local Host headers and cross-origin HTTP/WebSocket requests; JSON APIs require `Content-Type: application/json`. Hub embedding and local command-line calls still work. Direct LAN access is not supported.
 
-Service requests are sent once, so a lost response cannot silently repeat a billable operation. Only the decision demo's keyless connection warm-up opts into one stale-connection retry.
+Service requests are sent once, so a lost response cannot silently repeat a billable operation. Only the decision demo's keyless connection warm-up opts into one stale-connection retry. **Stop**, or closing the page, cancels the run on the server too: nothing more is sent, though a request already on its way may still be billed.
+
+The pages load their fonts from this machine, so they open on networks where Google Fonts is slow or blocked.
 
 ## Layout
 
@@ -68,7 +70,7 @@ demobox/
 
 ## Tests
 
-Tests cover local HTTP/WebSocket access controls, transport retry safety, and Web IQ relevance scoring. They use mocks and a loopback server, so they need no keys or external network:
+Tests cover local HTTP/WebSocket access controls, stopping a run, transport retry safety, hub status, answer matching, and Web IQ relevance scoring. They use mocks and a loopback server, so they need no keys or external network:
 
 ```bash
 uv run pytest
