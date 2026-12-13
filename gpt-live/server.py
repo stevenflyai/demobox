@@ -44,7 +44,7 @@ def normalize_base_url(raw: str) -> str:
 RAW_BASE_URL = env("BASE_URL") or env("AZURE_OPENAI_ENDPOINT")
 BASE_URL = normalize_base_url(RAW_BASE_URL)
 API_KEY = env("API_KEY") or env("AZURE_OPENAI_API_KEY")
-MODEL = env("GPT_LIVE_MODEL", "gpt-live-1")
+MODEL = env("GPT_LIVE_MODEL", "gpt-live-1.1")
 VOICE = env("GPT_LIVE_VOICE", "marin")
 DELEGATION_MODEL = env("DELEGATION_MODEL")
 REASONING_EFFORT = env("DELEGATION_REASONING_EFFORT")

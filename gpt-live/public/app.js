@@ -2,7 +2,9 @@
 // WebRTC: mic and voice travel as media tracks; events go over the "oai-events" data channel.
 // WebSocket: this page streams PCM16 24 kHz through the local server relay (/live) and plays the deltas back.
 
+import { onHubLanguage } from '/shared/embed.js';
 import { t, lang, setLang, applyStatic, LANGS } from './i18n.js';
+import { VOICES } from './voices.js';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -18,8 +20,6 @@ const els = {
   log: $('log'), logCount: $('logCount'), audio: $('remoteAudio'),
 };
 
-// marin is the documented default; the rest are the GPT-Live launch voices.
-const VOICES = ['marin', 'quartz', 'ripple', 'vesper', 'willow', 'stone', 'gleam', 'meridian', 'bossa', 'tempo', 'beacon', 'delta', 'cinder'];
 const SAMPLE_RATE = 24000;
 const BIN = 0.05; // seconds per timeline bar
 
@@ -60,10 +60,11 @@ async function init() {
   if (CFG.hubUrl) document.getElementById('home').href = CFG.hubUrl;
   renderConfig();
 
-  if (!VOICES.includes(CFG.voice)) VOICES.unshift(CFG.voice);
+  // A custom voice from .env
+  if (!VOICES.some((x) => x.id === CFG.voice)) VOICES.unshift({ id: CFG.voice, name: CFG.voice });
   fillVoices();
   if (!els.instructions.value.trim()) els.instructions.value = CFG.defaultInstructions;
-  els.laneVoice.textContent = els.voice.value;
+  showLaneVoice();
 
   if (!CFG.ready) {
     els.status.dataset.state = 'error';
@@ -113,18 +114,32 @@ function setStatus(key) {
 
 function fillVoices() {
   const saved = loadSettings().voice;
+  const languageName = new Intl.DisplayNames([lang], { type: 'language' });
+  const groups = new Map();
   els.voice.innerHTML = '';
   for (const v of VOICES) {
     const o = document.createElement('option');
-    o.value = v;
-    o.textContent = v[0].toUpperCase() + v.slice(1) + (v === CFG?.voice ? ` ${t('setup.voiceDefault')}` : '');
-    els.voice.append(o);
+    o.value = v.id;
+    const style = [v.accent && t(`accent.${v.accent}`), v.tone && t(`tone.${v.tone}`)].filter(Boolean).join(t('setup.voiceJoin'));
+    o.textContent = v.name + (style ? ` · ${style}` : '') + (v.id === CFG?.voice ? ` ${t('setup.voiceDefault')}` : '');
+    if (v.language && !groups.has(v.language)) {
+      const g = document.createElement('optgroup');
+      g.label = languageName.of(v.language);
+      groups.set(v.language, g);
+      els.voice.append(g);
+    }
+    (groups.get(v.language) ?? els.voice).append(o);
   }
-  els.voice.value = VOICES.includes(saved) ? saved : CFG?.voice || 'marin';
+  els.voice.value = VOICES.some((x) => x.id === saved) ? saved : CFG?.voice || 'marin';
+}
+
+function showLaneVoice() {
+  els.laneVoice.textContent = VOICES.find((x) => x.id === els.voice.value)?.name ?? els.voice.value;
 }
 
 function wireUi() {
   els.lang.addEventListener('change', () => switchLang(els.lang.value));
+  onHubLanguage((next) => { if (next !== lang && LANGS[next]) { els.lang.value = next; switchLang(next); } });
   els.startBtn.addEventListener('click', () => (S.phase === 'live' || S.phase === 'connecting' ? stop() : start()));
   els.muteBtn.addEventListener('click', toggleMute);
   els.resetInstructions.addEventListener('click', () => {
@@ -132,7 +147,7 @@ function wireUi() {
     saveSettings();
   });
   for (const el of [els.voice, els.transport, els.instructions]) el.addEventListener('change', saveSettings);
-  els.voice.addEventListener('change', () => (els.laneVoice.textContent = els.voice.value));
+  els.voice.addEventListener('change', showLaneVoice);
   els.injectForm.addEventListener('submit', (e) => { e.preventDefault(); injectContext(); });
   els.injectText.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); injectContext(); }
