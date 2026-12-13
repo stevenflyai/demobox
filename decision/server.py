@@ -19,7 +19,7 @@ from fastapi import Request
 
 from demokit import (
     Upstream, UpstreamError, auth_headers, create_app, is_azure_host, key_missing, load_env, num, origin, parse_url,
-    read_json, reply, safe_host, serve, upstream_message, with_hint,
+    read_json, reply, safe_host, serve, upstream_message, while_connected, with_hint,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -29,7 +29,7 @@ env = load_env(__file__)
 
 # Two wire protocols cover all three providers:
 #   systemone : { model, state, questions: { name: { type: noul|choice|score, instructions, criteria } } }
-#               used by Microsoft-Decision-1 (Foundry) and TypeSafe Jev
+#               used by Microsoft-Decision-1.1 (Foundry) and TypeSafe Jev
 #   decisions : { model, input, questions: [ { type: predicate|choice|score, name, instructions, choices|levels } ] }
 #               used by the OpenAI / Azure OpenAI Decisions API
 
@@ -107,7 +107,7 @@ def provider(id, label, vendor, protocol, prefix, model, base_url="", price=(0, 
 
 
 PROVIDERS = [
-    provider("microsoft", "Microsoft-Decision-1", "Microsoft Foundry", "systemone", "MS_DECISION", "Microsoft-Decision-1", price=(0.042, 0)),
+    provider("microsoft", "Microsoft-Decision-1.1", "Microsoft Foundry", "systemone", "MS_DECISION", "Microsoft-Decision-1.1", price=(0.042, 0)),
     provider("openai", "GPT Decisions API", "OpenAI / Azure OpenAI", "decisions", "GPT_DECISION", "gpt-6-luna", price=(0.10, 0)),
     provider("jev", "Jev", "TypeSafe", "systemone", "JEV", "jev-latest", "https://api.typesafe.ai", price=(0.042, 0)),
 ]
@@ -180,11 +180,11 @@ def normalize_answers(p: Provider, data, questions: list[dict]) -> list[dict]:
                 for idx, o in enumerate(q["options"])
             ]
 
-        def answer_for(i, q):
-            found = next((x for x in listed if isinstance(x, dict) and x.get("name") == q["name"]), None)
-            return found if found is not None else (listed[i] if i < len(listed) else None)
-
-        return [normalize_one(q, answer_for(i, q), dist) for i, q in enumerate(questions)]
+        # Position counts only when no answer is named and none is missing; otherwise a skipped question would show
+        # its neighbour's answer.
+        unnamed = len(listed) == len(questions) and all(isinstance(x, dict) and x.get("name") is None for x in listed)
+        by_name = {} if unnamed else {x["name"]: x for x in reversed(listed) if isinstance(x, dict) and isinstance(x.get("name"), str)}
+        return [normalize_one(q, listed[i] if unnamed else by_name.get(q["name"]), dist) for i, q in enumerate(questions)]
 
     by_name = answers if isinstance(answers, dict) else {}
 
@@ -343,7 +343,7 @@ async def decide(request: Request):
         print(f"[{p.id}] → POST {p.endpoint}\n{json.dumps(request_body, ensure_ascii=False)}")
 
     try:
-        r = await upstream.send(p.endpoint, "POST", p.headers(), request_body)
+        r = await while_connected(request, upstream.send(p.endpoint, "POST", p.headers(), request_body))
     except UpstreamError as exc:
         print(f"[{p.id}] {exc}")
         return reply({"ok": False, "provider": p.id, "error": f"Could not reach {safe_host(p.endpoint)}: {exc}",
@@ -384,7 +384,7 @@ async def warm():
 
     async def ping(p: Provider) -> dict:
         try:
-            r = await upstream.send(p.endpoint, headers={"Accept": "application/json"})
+            r = await upstream.send(p.endpoint, headers={"Accept": "application/json"}, retry=True)
         except UpstreamError as exc:
             return {"id": p.id, "ok": False, "error": str(exc)}
         t = r.timing

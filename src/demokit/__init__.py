@@ -13,10 +13,10 @@ from .upstream import (
     upstream_message,
     with_hint,
 )
-from .web import create_app, read_json, reply, serve
+from .web import Disconnected, create_app, read_json, reply, serve, while_connected
 
 __all__ = [
-    "Env", "Reply", "Upstream", "UpstreamError", "auth_headers", "create_app", "dig", "is_azure_host", "key_missing",
+    "Disconnected", "Env", "Reply", "Upstream", "UpstreamError", "auth_headers", "create_app", "dig", "is_azure_host", "key_missing",
     "load_env", "num", "origin", "parse_url", "read_json", "reply", "safe_host", "serve", "truthy", "upstream_message",
-    "with_hint",
+    "while_connected", "with_hint",
 ]

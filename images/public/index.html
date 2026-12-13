@@ -5,9 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Image models</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='3' y='3' width='12' height='12' rx='3' fill='%23127A5B'/%3E%3Crect x='17' y='3' width='12' height='12' rx='3' fill='%23B4237A'/%3E%3Crect x='3' y='17' width='12' height='12' rx='3' fill='%231D4ED8'/%3E%3Crect x='17' y='17' width='12' height='12' rx='3' fill='%236D28D9'/%3E%3C/svg%3E">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/shared/fonts.css">
   <link rel="stylesheet" href="styles.css">
   <script>if (self !== top) document.documentElement.classList.add('embedded'); // inside the DemoBox hub</script>
 </head>
@@ -16,7 +14,7 @@
     <div class="brand">
       <a class="home" id="home" href="http://localhost:8000/" title="Back to all demos" data-i18n-title="home.title">← DemoBox</a>
       <h1 data-i18n="doc.title">Image models</h1>
-      <p class="tagline" data-i18n="brand.tagline">Same prompt, four image models: speed, quality, and instruction following</p>
+      <p class="tagline" data-i18n="brand.tagline">One prompt, GPT-Image and MAI-Image side by side: speed, quality, and instruction following</p>
     </div>
     <ul class="providers" id="providers" aria-label="Models" data-i18n-aria="providers.label"></ul>
     <select id="lang" class="lang" aria-label="Interface language" data-i18n-aria="lang.label"></select>
@@ -55,9 +53,9 @@
           <span><span data-i18n="quality.label">Quality</span> <small data-i18n="quality.hint">GPT-Image only</small></span>
           <select id="quality"></select>
         </label>
-        <label class="check-field" data-i18n-title="grounding.title" title="MAI-Image-2.6 can look up real-world entities on Bing before drawing them">
+        <label class="check-field" data-i18n-title="grounding.title" title="MAI-Image-2.6 and 2.6-Flash can look up real-world entities on Bing before drawing them. The 2.7 models don't support it yet.">
           <input type="checkbox" id="grounding">
-          <span><span data-i18n="grounding.label">Web grounding</span> <small data-i18n="grounding.hint">MAI only</small></span>
+          <span><span data-i18n="grounding.label">Web grounding</span> <small data-i18n="grounding.hint">MAI-Image-2.6 only</small></span>
         </label>
       </div>
       <p class="size-note muted" id="sizeNote"></p>
@@ -69,6 +67,7 @@
 
       <div class="run-row">
         <button id="runBtn" class="btn primary" disabled data-i18n="btn.run">Generate on all models</button>
+        <button id="stopBtn" class="btn" hidden data-i18n="btn.stop" data-i18n-title="btn.stopTitle">Stop</button>
         <label class="repeat">
           <span data-i18n="runs.label">Runs</span>
           <select id="repeat">

@@ -2,16 +2,22 @@
 
 - GET  /api/config     : which models (and the optional judge) are configured (never returns keys)
 - POST /api/generate   : runs one model on { provider, prompt, aspect, size, quality, webGrounding } and returns
-                         the image id, its measured latency, token usage and cost, and the raw request/response
+                         the image id, its measured latency, token usage and cost, the size it was upscaled from
+                         (if the service says so), and the raw request/response
 - GET  /api/images/:id : the generated image (kept in memory for the last MAX_IMAGES runs)
-- POST /api/judge      : asks a vision model whether an image meets each checklist item, and rates its quality
+- POST /api/judge      : asks a vision model whether one image meets each checklist item
+- POST /api/compare    : shows the same model all images of a run side by side, twice in opposite orders, and returns
+                         each image's average quality score with the defects it found
 Keys are read from .env and never leave this process.
 """
 
+import asyncio
 import base64
 import json
 import os
+import random
 import re
+import string
 import struct
 import uuid
 from collections import OrderedDict
@@ -22,7 +28,7 @@ from fastapi import Request, Response
 
 from demokit import (
     Upstream, UpstreamError, auth_headers, create_app, dig, is_azure_host, key_missing, load_env, num, origin, parse_url,
-    read_json, reply, safe_host, serve, upstream_message, with_hint,
+    read_json, reply, safe_host, serve, upstream_message, while_connected, with_hint,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -32,7 +38,8 @@ env = load_env(__file__)
 
 # Two wire protocols:
 #   openai : { model, prompt, size: "WxH", quality, n }   → <base>/openai/v1/images/generations
-#   mai    : { model, prompt, width, height, web_grounding } → <resource>.services.ai.azure.com/mai/v1/images/generations
+#   mai    : { model, prompt, width, height } → <resource>.services.ai.azure.com/mai/v1/images/generations
+#            plus web_grounding, which only the 2.6 models use
 # Both return { data: [{ b64_json }] }. The judge uses a third: the Responses API.
 
 
@@ -80,6 +87,7 @@ class Connection:
     id: str = ""
     vendor: str = ""
     price: dict | None = None
+    web_grounding: bool = False
 
     def problems(self) -> list[str]:
         problems = []
@@ -109,10 +117,10 @@ def connection(prefix: str, group: str, protocol: str, label: str, model: str = 
     )
 
 
-def model(id, label, vendor, protocol, group, prefix, default_model, price) -> Connection:
-    """A generation model. Default prices are list prices in USD per 1M tokens (text input, image output) as of
-    October 2026; set *_PRICE_INPUT_PER_1M / *_PRICE_OUTPUT_PER_1M to match your contract."""
-    return connection(prefix, group, protocol, label, default_model, id=id, vendor=vendor, price={
+def model(id, label, vendor, protocol, group, prefix, default_model, price, web_grounding=False) -> Connection:
+    """A generation model. Default prices are Global list prices in USD per 1M tokens (text input, image output) as of
+    December 2026; set *_PRICE_INPUT_PER_1M / *_PRICE_OUTPUT_PER_1M to match your contract."""
+    return connection(prefix, group, protocol, label, default_model, id=id, vendor=vendor, web_grounding=web_grounding, price={
         "input": env.number(f"{prefix}_PRICE_INPUT_PER_1M", price[0]),
         "output": env.number(f"{prefix}_PRICE_OUTPUT_PER_1M", price[1]),
     })
@@ -121,8 +129,10 @@ def model(id, label, vendor, protocol, group, prefix, default_model, price) -> C
 PROVIDERS = [
     model("flare", "GPT-Image-2.5 Flare", "Azure OpenAI", "openai", "GPT_IMAGE", "GPT_IMAGE_FLARE", "gpt-image-2.5-flare", (5, 30)),
     model("sunburst", "GPT-Image-2.5 Sunburst", "Azure OpenAI", "openai", "GPT_IMAGE", "GPT_IMAGE_SUNBURST", "gpt-image-2.5-sunburst", (5, 30)),
-    model("mai", "MAI-Image-2.6", "Microsoft AI", "mai", "MAI", "MAI_IMAGE", "MAI-Image-2.6", (5, 38)),
-    model("maiflash", "MAI-Image-2.6-Flash", "Microsoft AI", "mai", "MAI", "MAI_IMAGE_FLASH", "MAI-Image-2.6-Flash", (1.75, 19)),
+    model("mai27", "MAI-Image-2.7", "Microsoft AI", "mai", "MAI", "MAI_IMAGE_27", "MAI-Image-2.7", (5, 34)),
+    model("mai27flash", "MAI-Image-2.7-Flash", "Microsoft AI", "mai", "MAI", "MAI_IMAGE_27_FLASH", "MAI-Image-2.7-Flash", (1.75, 10)),
+    model("mai", "MAI-Image-2.6", "Microsoft AI", "mai", "MAI", "MAI_IMAGE", "MAI-Image-2.6", (5, 38), web_grounding=True),
+    model("maiflash", "MAI-Image-2.6-Flash", "Microsoft AI", "mai", "MAI", "MAI_IMAGE_FLASH", "MAI-Image-2.6-Flash", (1.75, 19), web_grounding=True),
 ]
 
 # The judge is an Azure OpenAI deployment, so it shares the GPT-Image resource unless JUDGE_* says otherwise.
@@ -134,7 +144,7 @@ TIMEOUT = env.number("REQUEST_TIMEOUT_SECONDS", 180) or 180
 DEBUG = env.flag("DEBUG")
 HUB_URL = os.environ.get("DEMOBOX_HUB_URL") or "http://localhost:8000"
 
-# Every aspect ratio maps to one pixel size that all four models accept, so they render the same number of
+# Every aspect ratio maps to one pixel size that every model accepts, so all images have the same number of
 # pixels: GPT-Image needs edges in multiples of 16; MAI-Image-2.6 needs both edges ≥ 768 and at most
 # 2,359,296 pixels. "large" sits right at the MAI limit.
 SIZES = {
@@ -150,6 +160,7 @@ SIZES = {
 QUALITIES = ["low", "medium", "high", "xhigh", "max", "auto"]  # GPT-Image only; MAI has no quality setting
 MAX_PROMPT_CHARS = 32_000
 MAX_CHECKS = 20
+MAX_COMPARED = 12  # images in one comparison
 
 # Generated images, oldest first. Each is a few MB, so only the most recent ones are kept.
 MAX_IMAGES = 48
@@ -163,7 +174,7 @@ def build_request(p: Connection, body: dict) -> dict:
     if p.protocol == "openai":
         return {"model": p.model, "prompt": body["prompt"], "size": f"{width}x{height}", "quality": body["quality"], "n": 1}
     request = {"model": p.model, "prompt": body["prompt"], "width": width, "height": height}
-    if body["webGrounding"]:
+    if body["webGrounding"] and p.web_grounding:
         request["web_grounding"] = True
     return request
 
@@ -200,6 +211,12 @@ def normalize_usage(u) -> dict | None:
     return None if usage["input"] is None and usage["output"] is None else usage
 
 
+def upscaled_from(data: dict) -> dict | None:
+    """The size the model really drew, when the service enlarged it to the requested one (MAI "upsampler" field)."""
+    m = re.fullmatch(r"(\d+)x(\d+)", str(dig(data, "upsampler", "input_size") or ""))
+    return {"width": int(m[1]), "height": int(m[2])} if m else None
+
+
 def redact_images(value):
     """Base64 images make the wire view unreadable; replace each with its size."""
     if isinstance(value, list):
@@ -214,31 +231,84 @@ def redact_images(value):
 
 # ───────────────────────── judge ─────────────────────────
 
-JUDGE_INSTRUCTIONS = "\n".join([
-    "You grade an AI-generated image. You are given the prompt the image model received, a numbered list of requirements, and the image.",
-    "For each requirement, decide whether the image clearly satisfies it. Be strict: if it is only partly met, ambiguous, or you cannot tell, it fails. For text in the image, the spelling must match exactly.",
-    "Give a one-sentence reason per requirement that names what you see.",
-    "Then rate the overall image quality from 1 to 10, ignoring the requirements: realism or stylistic coherence, anatomy and hands, legibility of any text, lighting, composition, and visible artifacts. 10 is flawless professional work.",
-])
+# Both prompts make the judge search for defects before it decides. Asked for a score straight away, it gives almost
+# every image 9 out of 10, including ones with a misspelled sign or a part left blank.
+DEFECTS = """Look for defects region by region: the corners and edges (blank, cut-off, or unfinished areas), every object (duplicated, merged, or extra parts; impossible shapes; wrong count), every person or character (eyes, hands, fingers, limbs, and whether a repeated character stays the same), physics (liquids, shadows, reflections, things that start or end in mid-air), and every piece of text, also incidental text on props. Read text glyph by glyph, not by what it should say: a Chinese character with a wrong, missing, or extra stroke is a different or invalid character and is a major defect.
+Severity: minor = only visible on close inspection; major = a viewer comparing images would notice it; critical = obvious at first glance."""
 
-JUDGE_SCHEMA = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["checks", "quality", "quality_notes"],
-    "properties": {
-        "checks": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "additionalProperties": False,
-                "required": ["index", "pass", "reason"],
-                "properties": {"index": {"type": "integer"}, "pass": {"type": "boolean"}, "reason": {"type": "string"}},
-            },
-        },
-        "quality": {"type": "integer"},
-        "quality_notes": {"type": "string"},
-    },
-}
+CHECK_INSTRUCTIONS = f"""You are a demanding art director checking an AI-generated image. You are given the prompt the image model received, a numbered list of requirements, and the image.
+1. Transcribe every piece of text you see, exactly as drawn.
+2. List the defects. {DEFECTS}
+3. For each requirement, first write in one sentence what the image actually shows as evidence, then decide. Pass only if it is fully met; partly met, ambiguous, or not visible fails.
+Write in English, except for quoted text."""
+
+COMPARE_INSTRUCTIONS = f"""You are a demanding art director. One or more AI image models received the same prompt; their images are labeled with letters in random order. Judge how good each image is.
+1. For each image, transcribe any text that is misspelled or malformed, then list its defects. {DEFECTS}
+Whether each image does what the prompt asked is scored separately: do not mark an image down only because something requested is missing, different, or extra. Do mark down anything that looks wrong in the image itself, including misspelled or malformed text.
+2. Rate each image from 1 to 10, judging them against each other as well as the scale: if one image is visibly better than another, its score must be higher. Equal scores are right only when you would not prefer either. Start from the defects you listed; do not score on first impression:
+10 = no defect found after a careful search; indistinguishable from the best professional work.
+8-9 = only minor defects that most viewers would not notice.
+6-7 = one major defect, or several minor ones a viewer would notice.
+4-5 = several major defects, or one critical defect (a viewer sees at once that something is wrong).
+1-3 = broken image.
+3. Say in one sentence what decided each image's score. Do not mention other images by letter.
+Write in English, except for quoted text."""
+
+
+def strict(**properties) -> dict:
+    return {"type": "object", "additionalProperties": False, "required": list(properties), "properties": properties}
+
+
+def list_of(item: dict) -> dict:
+    return {"type": "array", "items": item}
+
+
+TEXT = {"type": "string"}
+# Fields are written in this order, so the evidence comes before the verdict.
+DEFECT = strict(where=TEXT, problem=TEXT, severity={"type": "string", "enum": ["minor", "major", "critical"]})
+CHECK_SCHEMA = strict(
+    text_seen=list_of(TEXT), defects=list_of(DEFECT),
+    checks=list_of(strict(**{"index": {"type": "integer"}, "evidence": TEXT, "pass": {"type": "boolean"}})),
+)
+COMPARE_SCHEMA = strict(images=list_of(strict(
+    label=TEXT, text_errors=list_of(TEXT), defects=list_of(DEFECT), quality={"type": "integer"}, summary=TEXT)))
+
+
+class JudgeError(Exception):
+    """The judge gave no usable answer; the message is for the page."""
+
+
+async def ask_judge(instructions: str, content: list[dict], schema: dict) -> tuple[dict, str, int]:
+    """One judge call: its parsed answer, the model that gave it, and how long it took in ms."""
+    request_body = {
+        "model": JUDGE.model,
+        "instructions": instructions,
+        "input": [{"role": "user", "content": content}],
+        "text": {"format": {"type": "json_schema", "name": "image_grade", "strict": True, "schema": schema}},
+    }
+    if JUDGE_EFFORT:
+        request_body["reasoning"] = {"effort": JUDGE_EFFORT}
+    try:
+        r = await upstream.send(JUDGE.endpoint, "POST", JUDGE.headers(), request_body)
+    except UpstreamError as exc:
+        raise JudgeError(f"Could not reach {safe_host(JUDGE.endpoint)}: {exc}") from exc
+    if DEBUG:
+        print(f"[judge] ← {r.status} {r.timing['totalMs']}ms {r.text[:1000]}")
+    if not r.ok:
+        error = upstream_error(JUDGE, r.status, r.data, r.text)
+        print(f"[judge] {r.status} {error}")
+        raise JudgeError(error)
+    try:
+        grade = json.loads(output_text(r.data))
+    except ValueError:
+        grade = None
+    if not isinstance(grade, dict):
+        raise JudgeError("The judge did not return a grade")
+    return grade, (r.data.get("model") if isinstance(r.data, dict) else None) or JUDGE.model, r.timing["totalMs"]
+
+
+def image_part(img: dict) -> dict:
+    return {"type": "input_image", "image_url": f"data:{img['mime']};base64,{base64.b64encode(img['buf']).decode()}", "detail": "high"}
 
 
 def output_text(data) -> str:
@@ -254,6 +324,71 @@ def output_text(data) -> str:
     return ""
 
 
+def read_verdicts(listed: list, n: int) -> list[dict | None] | None:
+    """One verdict per requirement, matched only by the judge's own number (from 1). A requirement it skipped is None,
+    not graded. Numbers that repeat or fall outside the checklist make the whole reply unusable: None."""
+    if not n:
+        return []
+    by_index = {}
+    for c in listed:
+        index = c.get("index") if isinstance(c, dict) else None
+        if isinstance(index, bool) or index not in range(1, n + 1) or index in by_index:
+            return None
+        by_index[index] = c
+    return [
+        {"pass": c["pass"], "reason": str(c.get("evidence") or "")}
+        if (c := by_index.get(i)) and isinstance(c.get("pass"), bool) else None
+        for i in range(1, n + 1)
+    ]
+
+
+def read_comparison(grade: dict, labels: str) -> dict[str, dict] | None:
+    """Each image's score and defects by its letter. None unless every image has exactly one score from 1 to 10:
+    a comparison that lost or mixed up an image is no comparison."""
+    found = {}
+    for item in grade.get("images") if isinstance(grade.get("images"), list) else []:
+        label = str(item.get("label")).strip().removeprefix("Image ") if isinstance(item, dict) else None
+        quality = num(item.get("quality")) if label else None
+        if label not in labels or label in found or quality is None or not 1 <= quality <= 10:
+            return None
+        defects = [d for d in item.get("defects") or [] if isinstance(d, dict) and d.get("problem")]
+        found[label] = {
+            "score": quality,
+            "notes": str(item.get("summary") or ""),
+            "defects": [{k: str(d.get(k) or "") for k in ("severity", "where", "problem")} for d in defects],
+        }
+    return found if len(found) == len(labels) else None
+
+
+async def compare_images(prompt: str, shown: list[dict]) -> tuple[list[list[dict]], str, int]:
+    """Judges the images side by side, then again in the opposite order, because judges favor some positions.
+
+    Returns each image's grades (one per usable pass), the model, and the slower pass's time.
+    """
+    order = random.sample(range(len(shown)), len(shown))
+    orders = [order, order[::-1]] if len(shown) > 1 else [order]
+    labels = string.ascii_uppercase[:len(shown)]
+
+    async def look(order: list[int]):
+        content = [{"type": "input_text", "text": f'Prompt every image model received:\n"""\n{prompt}\n"""'}]
+        for label, i in zip(labels, order):
+            content += [{"type": "input_text", "text": f"Image {label}:"}, image_part(shown[i])]
+        grade, model, ms = await ask_judge(COMPARE_INSTRUCTIONS, content, COMPARE_SCHEMA)
+        by_label = read_comparison(grade, labels)
+        if by_label is None:
+            raise JudgeError("The judge did not score every image exactly once, so the scores can't be used")
+        return {i: by_label[label] for label, i in zip(labels, order)}, model, ms
+
+    results = await asyncio.gather(*(look(o) for o in orders), return_exceptions=True)
+    passes = [r for r in results if not isinstance(r, BaseException)]
+    for r in results:
+        if isinstance(r, BaseException):
+            print(f"[judge] one comparison failed: {r}")
+    if not passes:
+        raise results[0]
+    return [[by_image[i] for by_image, _, _ in passes] for i in range(len(shown))], passes[0][1], max(ms for _, _, ms in passes)
+
+
 # ───────────────────────── http ─────────────────────────
 
 app = create_app()
@@ -266,6 +401,7 @@ async def get_config():
         {
             "id": p.id, "label": p.label, "vendor": p.vendor, "protocol": p.protocol, "envPrefix": p.env_prefix,
             "model": p.model, "host": safe_host(p.endpoint) or None, "endpoint": p.endpoint or None, "price": p.price,
+            "webGrounding": p.web_grounding,
             "ready": not p.problems(), "problems": p.problems(),
         }
         for p in PROVIDERS
@@ -300,7 +436,7 @@ async def generate(request: Request):
     if DEBUG:
         print(f"[{p.id}] → POST {p.endpoint}\n{json.dumps(request_body, ensure_ascii=False)}")
     try:
-        r = await upstream.send(p.endpoint, "POST", p.headers(), request_body)
+        r = await while_connected(request, upstream.send(p.endpoint, "POST", p.headers(), request_body))
     except UpstreamError as exc:
         print(f"[{p.id}] {exc}")
         return reply({"ok": False, "provider": p.id, "error": f"Could not reach {safe_host(p.endpoint)}: {exc}",
@@ -344,6 +480,7 @@ async def generate(request: Request):
         "timing": r.timing,
         "model": data.get("model") or p.model,
         "image": {"id": image_id, "url": f"/api/images/{image_id}", "mime": mime, "bytes": len(buf), **dims},
+        "upscaledFrom": upscaled_from(data),
         "revisedPrompt": first["revised_prompt"] if isinstance(first.get("revised_prompt"), str) else None,
         "usage": usage,
         "cost": cost,
@@ -361,76 +498,71 @@ async def get_image(image_id: str):
 
 @app.post("/api/judge")
 async def judge(request: Request):
+    body = await read_json(request) or {}
+    shown, prompt, error = read_judge_request([body.get("imageId")], body.get("prompt"))
+    if error:
+        return error
+    raw_checks = body.get("checks") if isinstance(body.get("checks"), list) else []
+    checks = [c.strip() for c in raw_checks if isinstance(c, str) and c.strip()][:MAX_CHECKS]
+    if not checks:
+        return reply({"ok": True, "checks": []})
+
+    listed = "\n".join(f"{i + 1}. {c}" for i, c in enumerate(checks))
+    content = [
+        {"type": "input_text", "text": f'Prompt the image model received:\n"""\n{prompt}\n"""\n\nRequirements:\n{listed}'},
+        image_part(shown[0]),
+    ]
+    try:
+        grade, model, ms = await while_connected(request, ask_judge(CHECK_INSTRUCTIONS, content, CHECK_SCHEMA))
+    except JudgeError as exc:
+        return reply({"ok": False, "error": str(exc)})
+    if not isinstance(grade.get("checks"), list):
+        return reply({"ok": False, "error": "The judge did not return a grade"})
+    verdicts = read_verdicts(grade["checks"], len(checks))
+    if verdicts is None:
+        return reply({"ok": False, "error": "The judge numbered its verdicts wrongly, so they can't be matched to the checklist"})
+    print(f"[judge] {shown[0]['provider']} {ms}ms {sum(bool(v and v['pass']) for v in verdicts)}/{len(checks)} requirements met")
+    return reply({"ok": True, "model": model, "latencyMs": ms, "checks": verdicts})
+
+
+@app.post("/api/compare")
+async def compare(request: Request):
+    body = await read_json(request) or {}
+    ids = body.get("imageIds")
+    if not isinstance(ids, list) or not 1 <= len(ids) <= MAX_COMPARED or len({str(i) for i in ids}) < len(ids):
+        return reply({"ok": False, "error": f"Send between 1 and {MAX_COMPARED} different images to compare"}, 400)
+    shown, prompt, error = read_judge_request(ids, body.get("prompt"))
+    if error:
+        return error
+    try:
+        grades, model, ms = await while_connected(request, compare_images(prompt, shown))
+    except JudgeError as exc:
+        return reply({"ok": False, "error": str(exc)})
+
+    results = []
+    for image_id, img, looks in zip(ids, shown, grades):
+        scores = [g["score"] for g in looks]
+        harshest = min(looks, key=lambda g: g["score"])  # its defects explain the points lost
+        quality = sum(scores) / len(scores)
+        results.append({"id": image_id, "quality": quality, "scores": scores, "notes": harshest["notes"], "defects": harshest["defects"]})
+        print(f"[judge] {img['provider']} quality {quality:g} (scored {' and '.join(f'{x:g}' for x in scores)})")
+    return reply({"ok": True, "model": model, "latencyMs": ms, "images": results})
+
+
+def read_judge_request(ids: list, prompt) -> tuple[list[dict], str, Response | None]:
+    """The images to judge and the trimmed prompt, or the error to return."""
+    def fail(status=200, **extra):
+        return [], "", reply({"ok": False, **extra}, status)
+
     problems = JUDGE.problems()
     if problems:
-        return reply({"ok": False, "notConfigured": True, "error": "; ".join(problems)})
-    body = await read_json(request) or {}
-    image_id = body.get("imageId")
-    img = images.get(image_id) if isinstance(image_id, str) else None
-    if not img:
-        return reply({"ok": False, "error": "This image is no longer on the server. Generate it again."})
-    prompt = body.get("prompt")
+        return fail(notConfigured=True, error="; ".join(problems))
+    shown = [images.get(i) if isinstance(i, str) else None for i in ids]
+    if None in shown:
+        return fail(error=("This image is" if len(ids) == 1 else "Some of these images are") + " no longer on the server. Generate again.")
     if not isinstance(prompt, str) or not prompt.strip():
-        return reply({"ok": False, "error": "The prompt is empty"}, 400)
-    raw_checks = body.get("checks") if isinstance(body.get("checks"), list) else []
-    checks = [c for c in raw_checks if isinstance(c, str) and c.strip()][:MAX_CHECKS]
-
-    listed = "\n".join(f"{i + 1}. {c.strip()}" for i, c in enumerate(checks)) or "(none: return an empty checks array)"
-    image_url = f"data:{img['mime']};base64,{base64.b64encode(img['buf']).decode()}"
-    request_body = {
-        "model": JUDGE.model,
-        "instructions": JUDGE_INSTRUCTIONS,
-        "input": [{
-            "role": "user",
-            "content": [
-                {"type": "input_text", "text": f'Prompt the image model received:\n"""\n{prompt.strip()}\n"""\n\nRequirements:\n{listed}'},
-                {"type": "input_image", "image_url": image_url, "detail": "high"},
-            ],
-        }],
-        "text": {"format": {"type": "json_schema", "name": "image_grade", "strict": True, "schema": JUDGE_SCHEMA}},
-    }
-    if JUDGE_EFFORT:
-        request_body["reasoning"] = {"effort": JUDGE_EFFORT}
-
-    try:
-        r = await upstream.send(JUDGE.endpoint, "POST", JUDGE.headers(), request_body)
-    except UpstreamError as exc:
-        return reply({"ok": False, "error": f"Could not reach {safe_host(JUDGE.endpoint)}: {exc}"})
-    data = r.data
-    if DEBUG:
-        print(f"[judge] ← {r.status} {r.timing['totalMs']}ms {r.text[:1000]}")
-    if not r.ok:
-        error = upstream_error(JUDGE, r.status, data, r.text)
-        print(f"[judge] {r.status} {error}")
-        return reply({"ok": False, "status": r.status, "error": error})
-
-    try:
-        grade = json.loads(output_text(data))
-    except ValueError:
-        grade = None
-    if not isinstance(grade, dict) or not isinstance(grade.get("checks"), list):
-        return reply({"ok": False, "error": "The judge did not return a grade"})
-
-    def check(i: int):
-        # The judge numbers requirements from 1; map back by position when the index is off.
-        listed = grade["checks"]
-        c = next((x for x in listed if isinstance(x, dict) and x.get("index") == i + 1), None)
-        if c is None and i < len(listed):
-            c = listed[i]
-        if not isinstance(c, dict):
-            return None
-        return {"pass": c.get("pass") is True, "reason": str(c.get("reason") if c.get("reason") is not None else "")}
-
-    quality = num(grade.get("quality"))
-    print(f"[judge] {img['provider']} {r.timing['totalMs']}ms quality {grade.get('quality')}")
-    return reply({
-        "ok": True,
-        "model": (data.get("model") if isinstance(data, dict) else None) or JUDGE.model,
-        "latencyMs": r.timing["totalMs"],
-        "checks": [check(i) for i in range(len(checks))],
-        "quality": min(10, max(1, round_half_up(1 if quality is None else quality))),
-        "notes": str(grade.get("quality_notes") if grade.get("quality_notes") is not None else ""),
-    })
+        return fail(400, error="The prompt is empty")
+    return shown, prompt.strip(), None
 
 
 def upstream_error(c: Connection, status: int, data, text: str) -> str:

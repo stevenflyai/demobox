@@ -1,6 +1,7 @@
 // Decision models demo: edit a scenario, run it on every configured provider, compare the answers row by row.
 
 import { SCENARIOS } from './scenarios.js';
+import { onHubLanguage } from '/shared/embed.js';
 import { t, lang, setLang, applyStatic, LANGS } from './i18n.js';
 
 const $ = (id) => document.getElementById(id);
@@ -11,6 +12,7 @@ const els = {
   questions: $('questions'),
   addQuestion: $('addQuestion'),
   runBtn: $('runBtn'),
+  stopBtn: $('stopBtn'),
   repeat: $('repeat'),
   warm: $('warm'),
   warmStatus: $('warmStatus'),
@@ -28,9 +30,10 @@ const WARM_KEY = 'decision-demo.warm';
 const WARM_EVERY_MS = 20_000;
 
 let providers = [];       // from /api/config
-let runs = {};            // providerId → { status, latencies: [], last: response | null }
+let runs = {};            // providerId → { status: off|running|done|stopped|error, latencies: [], last: response | null }
 let ranQuestions = [];    // the questions of the last run, so editing doesn't reshuffle the results
 let running = false;
+let stopper = new AbortController(); // aborts the requests of the current run
 let warmTimer = null;
 let tokenNoteOpen = false; // keeps the explanation expanded across re-renders
 
@@ -41,6 +44,7 @@ async function init() {
   for (const [code, name] of Object.entries(LANGS)) els.lang.append(new Option(name, code));
   els.lang.value = lang;
   els.lang.addEventListener('change', () => switchLang(els.lang.value));
+  onHubLanguage((next) => { if (next !== lang && LANGS[next]) { els.lang.value = next; switchLang(next); } });
   for (const s of SCENARIOS) els.preset.append(new Option(scenarioTitle(s), s.id));
   const draft = loadDraft();
   if (draft) {
@@ -61,6 +65,7 @@ async function init() {
   els.state.addEventListener('input', saveDraft);
   els.questions.addEventListener('input', saveDraft);
   els.runBtn.addEventListener('click', run);
+  els.stopBtn.addEventListener('click', () => stopper.abort());
   els.results.addEventListener('toggle', (e) => {
     if (e.target.matches('.token-why')) tokenNoteOpen = e.target.open;
   }, true);
@@ -88,7 +93,7 @@ function switchLang(next) {
   setLang(next);
   for (const o of els.preset.options) o.textContent = scenarioTitle(SCENARIOS.find((s) => s.id === o.value));
   for (const li of els.questions.children) li.querySelector('.q-type').dispatchEvent(new Event('change'));
-  if (!running) els.runBtn.textContent = t('btn.run');
+  els.runBtn.textContent = t(running ? 'btn.running' : 'btn.run');
   renderProviders();
   render();
   scheduleWarm(true);
@@ -181,9 +186,9 @@ async function run() {
   if (!state || (typeof state === 'string' && !state.trim())) return showNotice(t('notice.noState'));
   if (!questions.length) return showNotice(t('notice.noQuestions'));
 
-  running = true;
-  els.runBtn.disabled = true;
-  els.runBtn.textContent = t('btn.running');
+  stopper = new AbortController();
+  const { signal } = stopper;
+  setRunning(true);
   ranQuestions = questions;
   const repeat = Number(els.repeat.value) || 1;
   runs = Object.fromEntries(providers.map((p) => [p.id, { status: p.ready ? 'running' : 'off', latencies: [], last: null }]));
@@ -198,9 +203,11 @@ async function run() {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ provider: p.id, state, questions }),
+          signal,
         });
         data = await res.json();
       } catch (err) {
+        if (signal.aborted) { r.status = r.latencies.length ? 'done' : 'stopped'; break; } // finished runs still count
         data = { ok: false, error: t('notice.serverError', { msg: err.message }) };
       }
       r.last = data;
@@ -212,13 +219,18 @@ async function run() {
     render();
   }));
 
-  running = false;
-  els.runBtn.disabled = false;
-  els.runBtn.textContent = t('btn.run');
+  setRunning(false);
 
   // A validation error is the same for every provider, so show it once above the results.
   const errors = Object.values(runs).filter((r) => r.status === 'error' && r.last && !r.last.status && !r.last.latencyMs);
   if (errors.length && errors.length === providers.filter((p) => p.ready).length) showNotice(errors[0].last.error);
+}
+
+function setRunning(on) {
+  running = on;
+  els.runBtn.disabled = on;
+  els.runBtn.textContent = t(on ? 'btn.running' : 'btn.run');
+  els.stopBtn.hidden = !on;
 }
 
 // ───────────────────────── warm connections ─────────────────────────
@@ -308,6 +320,7 @@ function headerCell(p) {
     const u = r.last?.usage;
     meta = `<span class="latency">${lat}</span>${timingBar(r.last?.timing)}${u?.input != null ? `<span class="muted">${t('head.tokens', { in: u.input, out: u.output ?? 0 })}</span>` : ''}`;
   } else if (r.status === 'running') meta = `<span class="muted">${t('head.waiting')}</span>`;
+  else if (r.status === 'stopped') meta = `<span class="muted">${t('head.stopped')}</span>`;
   else if (r.status === 'error') meta = `<span class="err">${r.last?.status ? `HTTP ${r.last.status}` : t('head.failed')}</span>`;
 
   return `
@@ -395,6 +408,7 @@ function answerCell(p, q, qi) {
 
   if (r.status === 'off') return wrap(`<span class="muted">${t('cell.off', { prefix: esc(p.envPrefix) })}</span>`, 'off');
   if (r.status === 'error') return wrap(qi === 0 ? `<p class="err">${esc(r.last?.error || t('cell.failed'))}</p>` : '', 'off');
+  if (r.status === 'stopped') return wrap(`<span class="muted">${t('head.stopped')}</span>`, 'off');
   const a = r.last?.ok ? r.last.answers?.[qi] : null;
   if (!a) return wrap(`<span class="skeleton" aria-label="${t('cell.waiting')}"></span>`);
 

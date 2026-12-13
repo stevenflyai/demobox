@@ -17,6 +17,8 @@ const STRINGS = {
     'btn.addQuestion': 'Add question',
     'btn.run': 'Run on all providers',
     'btn.running': 'Running…',
+    'btn.stop': 'Stop',
+    'btn.stopTitle': 'Sends nothing more. A request already on its way may still be billed.',
     'runs.label': 'Runs',
 
     'q.name': 'Question name',
@@ -52,6 +54,7 @@ const STRINGS = {
     'head.notConfigured': 'not configured',
     'head.waiting': 'waiting…',
     'head.failed': 'failed',
+    'head.stopped': 'Stopped',
     'head.median': 'median of {n} · {min}–{max}',
     'head.tokens': '{in} in · {out} out tokens',
     'timing.warm': 'warm · response {ms} ms',
@@ -68,11 +71,11 @@ const STRINGS = {
 
     'tokens.compare': 'Same request, different input token counts: {list}. Cost is input tokens × list price, so the same price per token can still mean a different cost per run.',
     'tokens.why': 'Why do the counts differ?',
-    'tokens.fixed': '<b>Jev adds about 250 input tokens to every request</b>, whatever the content. With a one-character input and one question, Jev reports 273 tokens and Microsoft-Decision-1 reports 23. Adding more text raises both by the same amount, so the gap stays at about 250. Most likely Jev wraps each request in its own prompt template and counts it.',
-    'tokens.language': '<b>English text counts the same; Chinese does not.</b> Both count about 16 tokens per English sentence. For Chinese text Jev counts about 1.5× as many tokens as Microsoft-Decision-1.',
+    'tokens.fixed': '<b>Jev adds about 250 input tokens to every request</b>, whatever the content. With a one-character input and one question, Jev reports 270 tokens and Microsoft-Decision-1.1 reports 19. Adding more text raises both by the same amount, so the gap stays at about 250. Most likely Jev wraps each request in its own prompt template and counts it.',
+    'tokens.language': '<b>English text counts the same; Chinese does not.</b> In our test both counted 12 tokens per English sentence. For Chinese text Jev counts about 1.5× as many tokens as Microsoft-Decision-1.1.',
     'tokens.short': '<b>The shorter the input, the bigger the gap.</b> For short classification or routing calls the fixed overhead is most of the bill: 250 tokens × $0.042 is about $10.50 extra per 1M calls.',
     'tokens.gpt': '<b>GPT Decisions uses a different wire format</b> (questions as an array, each choice with a description), so its request is longer before any counting differences.',
-    'tokens.source': 'Measured in October 2026 by sending identical payloads and comparing the usage each API returns. Your invoice is the final word.',
+    'tokens.source': 'Measured in December 2026 by sending identical payloads to Jev and Microsoft-Decision-1.1 and comparing the usage each API returns. Your invoice is the final word.',
 
     'cell.off': 'Set {prefix}_BASE_URL and _API_KEY in .env',
     'cell.failed': 'Request failed',
@@ -122,6 +125,8 @@ const STRINGS = {
     'btn.addQuestion': '添加问题',
     'btn.run': '在所有模型上运行',
     'btn.running': '运行中…',
+    'btn.stop': '停止',
+    'btn.stopTitle': '不再发送新的请求；已经发出的请求仍可能计费。',
     'runs.label': '次数',
 
     'q.name': '问题名称',
@@ -157,6 +162,7 @@ const STRINGS = {
     'head.notConfigured': '未配置',
     'head.waiting': '等待中…',
     'head.failed': '失败',
+    'head.stopped': '已停止',
     'head.median': '{n} 次中位数 · {min}–{max}',
     'head.tokens': '输入 {in} · 输出 {out} tokens',
     'timing.warm': '复用连接 · 响应 {ms} ms',
@@ -173,11 +179,11 @@ const STRINGS = {
 
     'tokens.compare': '同一个请求，各家报告的输入 token 数不同：{list}。成本 = 输入 token × 单价，所以单价相同，每次调用的成本也可能不同。',
     'tokens.why': '为什么 token 数不一样？',
-    'tokens.fixed': '<b>Jev 每次请求固定多计约 250 个输入 token</b>，与内容无关。只输入一个字、问一个问题时，Jev 报 273 个，Microsoft-Decision-1 报 23 个。输入加长时两家增加的一样多，差值始终约 250。最可能的原因是 Jev 在服务端给每个请求套了自己的提示模板，并计入了 token。',
-    'tokens.language': '<b>英文计数相同，中文不同。</b>每句英文两家都算约 16 个 token；同样的中文，Jev 计的 token 约是 Microsoft-Decision-1 的 1.5 倍。',
+    'tokens.fixed': '<b>Jev 每次请求固定多计约 250 个输入 token</b>，与内容无关。只输入一个字、问一个问题时，Jev 报 270 个，Microsoft-Decision-1.1 报 19 个。输入加长时两家增加的一样多，差值始终约 250。最可能的原因是 Jev 在服务端给每个请求套了自己的提示模板，并计入了 token。',
+    'tokens.language': '<b>英文计数相同，中文不同。</b>实测每句英文两家都算 12 个 token；同样的中文，Jev 计的 token 约是 Microsoft-Decision-1.1 的 1.5 倍。',
     'tokens.short': '<b>输入越短，差距越大。</b>分类、路由这类短文本调用里，固定开销占了大头：250 个 token × $0.042，每 100 万次调用约多花 $10.50。',
     'tokens.gpt': '<b>GPT Decisions 用的是另一种协议格式</b>（问题以数组发送，每个选项都带描述），请求本身就更长，还没算计数方式的差别。',
-    'tokens.source': '2026 年 10 月实测：向各家发送相同的请求，比较 API 返回的 usage。实际费用以账单为准。',
+    'tokens.source': '2026 年 12 月实测：向 Jev 和 Microsoft-Decision-1.1 发送相同的请求，比较 API 返回的 usage。实际费用以账单为准。',
 
     'cell.off': '在 .env 中设置 {prefix}_BASE_URL 和 _API_KEY',
     'cell.failed': '请求失败',

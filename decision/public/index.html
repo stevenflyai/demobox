@@ -5,9 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Decision models</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='4' y='16' width='6' height='12' rx='2' fill='%231D4ED8'/%3E%3Crect x='13' y='6' width='6' height='22' rx='2' fill='%23127A5B'/%3E%3Crect x='22' y='11' width='6' height='17' rx='2' fill='%23B4237A'/%3E%3C/svg%3E">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/shared/fonts.css">
   <link rel="stylesheet" href="styles.css">
   <script>if (self !== top) document.documentElement.classList.add('embedded'); // inside the DemoBox hub</script>
 </head>
@@ -42,6 +40,7 @@
 
       <div class="run-row">
         <button id="runBtn" class="btn primary" disabled data-i18n="btn.run">Run on all providers</button>
+        <button id="stopBtn" class="btn" hidden data-i18n="btn.stop" data-i18n-title="btn.stopTitle">Stop</button>
         <label class="repeat">
           <span data-i18n="runs.label">Runs</span>
           <select id="repeat">

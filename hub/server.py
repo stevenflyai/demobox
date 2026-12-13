@@ -1,7 +1,7 @@
 """DemoBox hub.
 
 - GET  /api/demos            : every demo in ../demos.json with its port and live status
-- POST /api/demos/{id}/start : runs the demo's server.py with this same Python
+- POST /api/demos/{id}/start : runs the demo's server.py with this same Python, after a Stop in progress has finished
 - POST /api/demos/{id}/stop  : stops a demo this hub started
 Run `python hub/server.py --all` to start every demo on launch. Listens on localhost only.
 """
@@ -14,13 +14,13 @@ import re
 import signal
 import subprocess
 import sys
-from collections import deque
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import httpx
-from fastapi import Request
 
 from demokit import create_app, reply, serve
 
@@ -38,13 +38,16 @@ NEW_GROUP = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if IS_WINDOWS
 @dataclass
 class Child:
     proc: asyncio.subprocess.Process | None
-    phase: str = "starting"  # starting | running | exited
+    phase: str = "starting"  # starting | running | stopping | exited
+    answered: bool = False  # has served /api/config at least once
     log: deque = field(default_factory=lambda: deque(maxlen=200))
     exit_code: int | None = None
     watcher: asyncio.Task | None = None
 
 
 children: dict[str, Child] = {}
+start_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)  # two Starts at once must not run a demo twice
+STOP_SECONDS = 10  # demos give open connections 3 seconds to finish, then exit
 
 # ───────────────────────── registry ─────────────────────────
 
@@ -70,28 +73,57 @@ def demo_port(folder: Path, fallback: int) -> int:
 
 # A proxy from the environment must never see localhost probes.
 probe_client = httpx.AsyncClient(timeout=1.2, trust_env=False)
+GRACE_SECONDS = 15  # how long a demo started elsewhere may fail to answer before its port counts as another app's
 
 
-async def probe(port: int) -> dict:
-    """Every demo serves GET /api/config with { ready, problems }. Anything else on the port is "something else"."""
+@dataclass
+class Seen:
+    """The last good answer on a port, and when it stopped answering."""
+
+    status: dict
+    silent_since: float | None = None
+
+
+seen: dict[int, Seen] = {}
+
+
+async def probe(port: int, ours: bool = False) -> dict:
+    """Every demo serves GET /api/config with { ready, problems }. Anything else on the port is "something else".
+
+    The page removes a demo's frame, and everything in it, when the demo isn't running, so one slow answer must not
+    look like that: a demo seen before keeps its last status, marked stale. ours means a process this hub started is
+    still alive, so the port is that demo's however long it stays silent.
+    """
+    data = None
     try:
-        r = await probe_client.get(f"http://{HOST}:{port}/api/config")
-    except httpx.TimeoutException:
-        return {"running": True, "foreign": True}
-    except httpx.HTTPError:
+        data = (await probe_client.get(f"http://{HOST}:{port}/api/config")).json()
+    except httpx.ConnectError:
+        seen.pop(port, None)  # nothing listens there
         return {"running": False}
-    try:
-        data = r.json()
-    except ValueError:
-        data = None
+    except (httpx.HTTPError, ValueError):
+        pass
     if isinstance(data, dict) and isinstance(data.get("ready"), bool):
-        return {"running": True, "ready": data["ready"], "problems": data.get("problems") or []}
-    return {"running": True, "foreign": True}
+        seen[port] = Seen({"running": True, "ready": data["ready"], "problems": data.get("problems") or []})
+        return seen[port].status
+
+    known = seen.get(port)
+    if known:
+        known.silent_since = known.silent_since or time.monotonic()
+        if ours or time.monotonic() - known.silent_since < GRACE_SECONDS:
+            return {**known.status, "stale": True}
+        del seen[port]
+    return {"running": False} if ours else {"running": True, "foreign": True}
 
 
 async def demo_status(d: dict) -> dict:
     child = children.get(d["id"])
-    live = await probe(d["port"])
+    managed = bool(child and child.phase != "exited")
+    live = await probe(d["port"], ours=managed)
+    phase = child.phase if child else None
+    if managed:
+        child.answered = child.answered or live["running"]
+        if not child.answered and phase != "stopping":
+            phase = "starting"  # the banner prints just before the first answer
     return {
         "id": d["id"],
         "name": d["name"],
@@ -103,8 +135,8 @@ async def demo_status(d: dict) -> dict:
         "port": d["port"],
         "url": f"http://localhost:{d['port']}",
         **live,
-        "managed": bool(child and child.phase != "exited"),
-        "phase": child.phase if child else None,
+        "managed": managed,
+        "phase": phase,
         "exitCode": child.exit_code if child else None,
         "log": list(child.log)[-40:] if child else [],
     }
@@ -114,7 +146,16 @@ async def demo_status(d: dict) -> dict:
 
 
 async def start_demo(d: dict) -> dict:
+    async with start_locks[d["id"]]:
+        return await launch(d)
+
+
+async def launch(d: dict) -> dict:
     existing = children.get(d["id"])
+    if existing and existing.phase == "stopping":
+        await asyncio.wait({existing.watcher}, timeout=STOP_SECONDS)
+        if existing.phase != "exited":
+            return {"ok": False, "error": f"{d['name']} is still stopping. Try again in a moment."}
     if existing and existing.phase != "exited":
         return {"ok": True}
     if (await probe(d["port"]))["running"]:
@@ -154,6 +195,7 @@ def stop_demo(demo_id: str) -> bool:
     child = children.get(demo_id)
     if not child or not child.proc or child.phase == "exited":
         return False
+    child.phase = "stopping"
     try:
         if IS_WINDOWS:
             subprocess.Popen(["taskkill", "/pid", str(child.proc.pid), "/T", "/F"])
@@ -204,23 +246,15 @@ async def list_demos():
 
 
 @app.post("/api/demos/{demo_id}/{action}")
-async def control(demo_id: str, action: str, request: Request):
+async def control(demo_id: str, action: str):
     if action not in ("start", "stop"):
         return reply({"error": "Not Found"}, 404)
-    if not same_origin(request):
-        return reply({"error": "Cross-origin request refused"}, 403)
     d = next((x for x in load_demos() if x["id"] == demo_id), None)
     if not d:
         return reply({"error": "Unknown demo"}, 404)
     if action == "start":
         return reply(await start_demo(d))
     return reply({"ok": stop_demo(d["id"])})
-
-
-def same_origin(request: Request) -> bool:
-    """Only the hub page itself may start or stop processes."""
-    origin = request.headers.get("origin")
-    return not origin or origin in (f"http://localhost:{PORT}", f"http://{HOST}:{PORT}")
 
 
 # ───────────────────────── start ─────────────────────────

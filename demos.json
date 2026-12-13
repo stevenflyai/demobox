@@ -19,7 +19,7 @@
   {
     "id": "decision",
     "name": "Decision models",
-    "tagline": "Microsoft-Decision-1 · GPT Decisions API · Jev",
+    "tagline": "Microsoft-Decision-1.1 · GPT Decisions API · Jev",
     "description": "Send the same input and typed questions (yes/no, choice, score) to three decision models at once. Compare answers, probabilities, agreement, and latency side by side.",
     "dir": "decision",
     "defaultPort": 3001,
@@ -27,7 +27,7 @@
     "i18n": {
       "zh": {
         "name": "决策模型",
-        "tagline": "Microsoft-Decision-1 · GPT Decisions API · Jev",
+        "tagline": "Microsoft-Decision-1.1 · GPT Decisions API · Jev",
         "description": "把同一段输入和带类型的问题（是/否、选择、评分）同时发给三个决策模型，并排比较答案、概率、一致性和延迟。",
         "tags": ["决策", "分类", "对比"]
       }
@@ -36,16 +36,16 @@
   {
     "id": "images",
     "name": "Image models",
-    "tagline": "GPT-Image-2.5 Flare & Sunburst · MAI-Image-2.6 & Flash",
-    "description": "Send one prompt to four image models on Foundry at the same pixel size. Compare time to image, a checklist score for instruction following, quality (by hand or a blind judge model), and cost per image.",
+    "tagline": "GPT-Image-2.5 Flare & Sunburst · MAI-Image-2.7 & 2.6 + Flash",
+    "description": "Send one prompt to six image models on Foundry at the same pixel size. Compare time to image, a checklist score for instruction following, quality (by hand or a blind judge model), and cost per image.",
     "dir": "images",
     "defaultPort": 3002,
     "tags": ["Images", "Generation", "Comparison"],
     "i18n": {
       "zh": {
         "name": "图像模型",
-        "tagline": "GPT-Image-2.5 Flare 与 Sunburst · MAI-Image-2.6 与 Flash",
-        "description": "把同一个提示词以相同像素尺寸发给 Foundry 上的四个图像模型，比较出图耗时、按检查清单评估的指令遵循、图片质量（人工或盲评模型打分）以及单张成本。",
+        "tagline": "GPT-Image-2.5 Flare 与 Sunburst · MAI-Image-2.7、2.6 及 Flash",
+        "description": "把同一个提示词以相同像素尺寸发给 Foundry 上的六个图像模型，比较出图耗时、按检查清单评估的指令遵循、图片质量（人工或盲评模型打分）以及单张成本。",
         "tags": ["图像", "生成", "对比"]
       }
     }

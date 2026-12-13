@@ -1,0 +1,35 @@
+// Voices OpenAI lists for GPT-Live (Live conversations guide, "Voice options"), grouped by language in the picker.
+// accent and tone are i18n keys. marin is the default and isn't in that table, so it has neither.
+const v = (id, name, language, accent, tone) => ({ id, name, language, accent, tone });
+
+export const VOICES = [
+  v('marin', 'Marin'),
+  v('pearl', 'Pearl', 'en', 'australian', 'feminine'),
+  v('quartz', 'Quartz', 'en', 'australian', 'feminine'),
+  v('ripple', 'Ripple', 'en', 'australian', 'masculine'),
+  v('halo', 'Halo', 'en', 'british', 'feminine'),
+  v('vesper', 'Vesper', 'en', 'british', 'masculine'),
+  v('willow', 'Willow', 'en', 'irish', 'feminine'),
+  v('stone', 'Stone', 'en', 'irish', 'masculine'),
+  v('gleam', 'Gleam', 'en', 'northAmerican', 'feminine'),
+  v('meridian', 'Meridian', 'en', 'northAmerican', 'masculine'),
+  v('delta', 'Delta', 'en', 'southernUS', 'feminine'),
+  v('cinder', 'Cinder', 'en', 'southernUS', 'masculine'),
+  v('beacon', 'Beacon', 'en', 'filipino', 'masculine'),
+  v('calandria', 'Calandria', 'es', 'argentine', 'feminine'),
+  v('compas', 'Compás', 'es', 'argentine', 'masculine'),
+  v('hornero', 'Hornero', 'es', 'argentine', 'masculine'),
+  v('luciernaga', 'Luciérnaga', 'es', 'mexican', 'feminine'),
+  v('destello', 'Destello', 'es', 'mexican', 'masculine'),
+  v('bossa', 'Bossa', 'pt', 'brazilian', 'feminine'),
+  v('tempo', 'Tempo', 'pt', 'brazilian', 'masculine'),
+  v('brise', 'Brise', 'fr', null, 'feminine'),
+  v('sillage', 'Sillage', 'fr', null, 'masculine'),
+  v('nuri', 'Nuri', 'de', null, 'feminine'),
+  v('juni', 'Juni', 'de', null, 'feminine'),
+  v('flitz', 'Flitz', 'de', null, 'masculine'),
+  v('harema', 'Harema', 'ja', null, 'feminine'),
+  v('shida', 'Shida', 'ja', null, 'masculine'),
+  v('noeul', 'Noeul', 'ko', null, 'feminine'),
+  v('nira', 'Nira', 'hi', null, 'feminine'),
+];
